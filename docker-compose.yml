@@ -13,6 +13,23 @@ services:
       - DEPLOYMIND_ROOT=/app
       - CANARY_HISTORY_PATH=/tmp/deploymind_canary_history.json
       - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173}
+      - DEPLOYMIND_ADMIN_TOKEN=${DEPLOYMIND_ADMIN_TOKEN:-}
+      - DEPLOYMIND_OPERATOR_TOKEN=${DEPLOYMIND_OPERATOR_TOKEN:-}
+      - DEPLOYMIND_VIEWER_TOKEN=${DEPLOYMIND_VIEWER_TOKEN:-}
+      - DEPLOYMIND_ALLOWED_GITHUB_USERS=${DEPLOYMIND_ALLOWED_GITHUB_USERS:-}
+      - DEPLOYMIND_GITHUB_OAUTH_OPERATOR=${DEPLOYMIND_GITHUB_OAUTH_OPERATOR:-false}
+      - INTERNAL_CONTROL_TOKEN=${INTERNAL_CONTROL_TOKEN:-}
+      - GITHUB_CLIENT_ID=${GITHUB_CLIENT_ID:-}
+      - GITHUB_CLIENT_SECRET=${GITHUB_CLIENT_SECRET:-}
+      - GITHUB_REDIRECT_URI=${GITHUB_REDIRECT_URI:-http://localhost:5173/api/gateway/github/oauth/callback}
+      - GITHUB_TOKEN=${GITHUB_TOKEN:-}
+      - FRONTEND_URL=${FRONTEND_URL:-http://localhost:5173}
+      - COOKIE_SECURE=${COOKIE_SECURE:-false}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
     networks:
       - deploymind-network
     depends_on:
@@ -28,7 +45,13 @@ services:
       - DEPLOYMENT_TRACK=stable
       - TASKS_DB_PATH=/data/tasks.db
       - WORKER_SERVICE_URL=http://worker_service:8002
+      - INTERNAL_CONTROL_TOKEN=${INTERNAL_CONTROL_TOKEN:-}
       - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=2)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
     volumes:
       - tasks_data:/data
     networks:
@@ -47,11 +70,19 @@ services:
       - ENABLE_CANARY_TEST_CONTROLS=true
       - TASKS_DB_PATH=/data/tasks.db
       - WORKER_SERVICE_URL=http://worker_service:8002
+      - INTERNAL_CONTROL_TOKEN=${INTERNAL_CONTROL_TOKEN:-}
       - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=2)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
     volumes:
       - tasks_data:/data
     networks:
       - deploymind-network
+    depends_on:
+      - worker_service
 
   worker_service:
     build:
@@ -60,6 +91,11 @@ services:
       - "${WORKER_SERVICE_PORT:-8002}:8002"
     environment:
       - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=2)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
     networks:
       - deploymind-network
 

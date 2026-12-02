@@ -1,3 +1,4 @@
+import os
 import unittest
 from unittest.mock import patch
 from fastapi.testclient import TestClient
@@ -121,9 +122,54 @@ class TestGatewayAnalyzeIntegration(unittest.TestCase):
         self.assertEqual(data["rollout_policy"]["strategy"], "strict_canary")
         self.assertEqual(data["rollout_policy"]["initial_canary_weight"], 5)
 
-    def test_canary_deploy_rejects_blocked_verdict(self):
-        res = self.client.post("/canary/deploy", json={"decision": "BLOCKED", "risk_level": "HIGH"})
-        self.assertEqual(res.status_code, 409)
+    def test_canary_endpoints_require_auth_and_operator_role(self):
+        for method_path in [
+            ("POST", "/canary/deploy", {"decision": "CANARY", "risk_level": "MEDIUM"}),
+            ("POST", "/canary/promote", None),
+            ("POST", "/canary/rollback", None),
+            ("POST", "/canary/reset", None),
+            ("POST", "/canary/probe", {"count": 2}),
+            ("POST", "/canary/fault", {"unhealthy": True}),
+        ]:
+            _, path, body = method_path
+            res = self.client.post(path, json=body)
+            self.assertEqual(res.status_code, 401, f"Expected 401 for unauthenticated {path}, got {res.status_code}")
+
+        with patch.dict(
+            os.environ,
+            {"DEPLOYMIND_OPERATOR_TOKEN": "op-secret-token-xyz", "DEPLOYMIND_VIEWER_TOKEN": "view-token-xyz"},
+            clear=False,
+        ):
+            # Viewer token is authenticated but forbidden (403) on deployment actions
+            for path, body in [
+                ("/canary/deploy", {"decision": "CANARY", "risk_level": "MEDIUM"}),
+                ("/canary/promote", None),
+                ("/canary/rollback", None),
+                ("/canary/reset", None),
+            ]:
+                res = self.client.post(path, json=body, headers={"Authorization": "Bearer view-token-xyz"})
+                self.assertEqual(res.status_code, 403, f"Expected 403 for viewer on {path}, got {res.status_code}")
+
+            # Operator token can authenticate and reach business logic (BLOCKED -> 409)
+            res = self.client.post(
+                "/canary/deploy",
+                json={"decision": "BLOCKED", "risk_level": "HIGH"},
+                headers={"Authorization": "Bearer op-secret-token-xyz"},
+            )
+            self.assertEqual(res.status_code, 409)
+
+            # Operator cookie session login/logout flow
+            login_res = self.client.post("/auth/login", json={"token": "op-secret-token-xyz"})
+            self.assertEqual(login_res.status_code, 200)
+            self.assertTrue(login_res.json()["can_deploy"])
+            self.assertNotIn("op-secret-token-xyz", login_res.text)
+
+            reset_res = self.client.post("/canary/reset")
+            self.assertEqual(reset_res.status_code, 200)
+
+            logout_res = self.client.post("/auth/logout")
+            self.assertEqual(logout_res.status_code, 200)
+            self.assertEqual(self.client.post("/canary/reset").status_code, 401)
 
     def test_canary_status_endpoint(self):
         res = self.client.get("/canary/status")
@@ -132,6 +178,11 @@ class TestGatewayAnalyzeIntegration(unittest.TestCase):
         self.assertIn("state", data)
         self.assertIn("canary_weight", data)
         self.assertIn("rollout_history", data)
+
+    def test_metrics_endpoint_direct_200(self):
+        res = self.client.get("/metrics", follow_redirects=False)
+        self.assertEqual(res.status_code, 200)
+        self.assertIn("http_requests_total", res.text)
 
     @patch("deploymind_core.pipeline.orchestrator.run_api_tests")
     @patch("deploymind_core.pipeline.orchestrator.run_health_checks")
@@ -146,6 +197,15 @@ class TestGatewayAnalyzeIntegration(unittest.TestCase):
         self.assertEqual(data["final_decision"], "BLOCKED")
         self.assertIn("BLOCKED", data["reason"])
 
+        # Tampering with client decision while referencing server analysis_id still blocks
+        with patch.dict(os.environ, {"DEPLOYMIND_OPERATOR_TOKEN": "op-secret-token-xyz"}, clear=False):
+            deploy_res = self.client.post(
+                "/canary/deploy",
+                json={"decision": "CANARY", "risk_level": "LOW", "analysis_id": data["analysis_id"]},
+                headers={"Authorization": "Bearer op-secret-token-xyz"},
+            )
+            self.assertEqual(deploy_res.status_code, 409)
+
     def test_invalid_inputs_return_422(self):
         for payload in [
             {"diff_text": ""},
@@ -156,6 +216,23 @@ class TestGatewayAnalyzeIntegration(unittest.TestCase):
         ]:
             res = self.client.post("/analyze", json=payload)
             self.assertEqual(res.status_code, 422, f"Expected 422 for payload {payload}, got {res.status_code}")
+
+        with patch.dict(os.environ, {"DEPLOYMIND_OPERATOR_TOKEN": "op-secret-token-xyz"}, clear=False):
+            hdr = {"Authorization": "Bearer op-secret-token-xyz"}
+            for bad_canary in [
+                {"steps": [50, 10]},
+                {"risk_score": 150},
+                {"decision": "BOGUS"},
+                {"risk_level": "EXTREME"},
+            ]:
+                r = self.client.post("/canary/deploy", json=bad_canary, headers=hdr)
+                self.assertEqual(r.status_code, 422, f"Expected 422 for canary payload {bad_canary}, got {r.status_code}")
+
+            bad_fault = self.client.post("/canary/fault", json={"latency_ms": 999999}, headers=hdr)
+            self.assertEqual(bad_fault.status_code, 422)
+
+        bad_task = self.client.post("/tasks/..%2Fcanary%2Ffault/process")
+        self.assertIn(bad_task.status_code, (404, 422))
 
 
 if __name__ == "__main__":

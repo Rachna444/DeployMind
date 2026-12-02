@@ -227,7 +227,7 @@ def analyze_external_project(
         p
         for p in proj_summary.risky_patterns
         if p.get("severity") == "critical"
-        or p.get("category") in ("syntax_error", "container_security", "config_error")
+        or p.get("category") in ("syntax_error", "container_security", "config_error", "secret_exposure")
     ]
     manifest_invalid = any("<invalid-" in u for m in proj_summary.manifests for u in m.get("unpinned_dependencies", [])) or bool(compose_errors)
 
@@ -244,6 +244,9 @@ def analyze_external_project(
         )
         validation_details["archive_security_audit"] = {
             "status": "PASS",
+            "check_type": "static",
+            "executed": True,
+            "runtime_executed": False,
             "execution": "none (static inspection only)",
             "details": archive_metadata or {},
         }
@@ -258,6 +261,9 @@ def analyze_external_project(
     )
     validation_details["manifest_and_config_audit"] = {
         "status": validation_results["manifest_and_config_audit"],
+        "check_type": "static",
+        "executed": True,
+        "runtime_executed": False,
         "manifests_found": len(proj_summary.manifests),
         "dockerfiles_found": len(proj_summary.dockerfiles),
         "unpinned_count": len(unpinned_all),
@@ -270,6 +276,9 @@ def analyze_external_project(
     )
     validation_details["static_security_scan"] = {
         "status": validation_results["static_security_scan"],
+        "check_type": "static",
+        "executed": True,
+        "runtime_executed": False,
         "critical_or_blocking_count": len(syntax_or_sec_failures),
         "total_findings": len(proj_summary.risky_patterns),
         "sample_findings": proj_summary.risky_patterns[:5],
@@ -281,7 +290,10 @@ def analyze_external_project(
     )
     validation_details["architecture_boundary_check"] = {
         "status": "PASS",
+        "check_type": "static",
+        "executed": True,
         "runtime_tests_executed": False,
+        "runtime_executed": False,
         "note": "Static architecture analysis only. Deploy into an isolated staging environment to run live HTTP health and load tests.",
         "services_count": len(proj_summary.services),
         "edges_count": len(dep_graph.get("dependencies", [])),
@@ -360,6 +372,13 @@ def analyze_external_project(
             "total_affected_services": len(affected_services),
             "executed_validations_count": len(validation_results),
             "validations_executed_live": False,
+            "static_checks_count": len(validation_results),
+            "runtime_checks_count": 0,
+            "runtime_checks_status": {
+                "health_checks": "NOT_EXECUTED",
+                "api_tests": "NOT_EXECUTED",
+                "load_tests": "NOT_EXECUTED",
+            },
             "total_project_files": len(rel_files),
         },
         analysis_scope="external_project",

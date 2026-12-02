@@ -142,23 +142,29 @@ class GitHubClient:
         return f"{self.oauth_base}/login/oauth/authorize?{query}"
 
     async def exchange_oauth_code(self, code: str) -> str:
+        cleaned_code = (code or "").strip()
+        if not cleaned_code:
+            raise GitHubIntegrationError("Missing GitHub OAuth authorization code.", status_code=400)
         cid, csec, redirect_uri = self.get_oauth_config()
         if not cid or not csec:
             raise GitHubIntegrationError(
                 "GitHub OAuth App credentials are missing on the backend.",
                 status_code=501,
             )
-        async with self._client_factory() as client:
-            res = await client.post(
-                f"{self.oauth_base}/login/oauth/access_token",
-                headers={"Accept": "application/json"},
-                data={
-                    "client_id": cid,
-                    "client_secret": csec,
-                    "code": code,
-                    "redirect_uri": redirect_uri,
-                },
-            )
+        try:
+            async with self._client_factory() as client:
+                res = await client.post(
+                    f"{self.oauth_base}/login/oauth/access_token",
+                    headers={"Accept": "application/json"},
+                    data={
+                        "client_id": cid,
+                        "client_secret": csec,
+                        "code": cleaned_code,
+                        "redirect_uri": redirect_uri,
+                    },
+                )
+        except httpx.RequestError as exc:
+            raise GitHubIntegrationError(f"Failed to contact GitHub OAuth endpoint: {type(exc).__name__}", status_code=502) from exc
         if res.status_code >= 400:
             raise GitHubIntegrationError(
                 f"GitHub OAuth token exchange failed (HTTP {res.status_code}).",
@@ -177,10 +183,29 @@ class GitHubClient:
             "User-Agent": "DeployMind-Analyzer/1.0",
             "X-GitHub-Api-Version": "2022-11-28",
         }
-        effective = token or os.getenv("GITHUB_TOKEN", "").strip() or None
+        effective = (token or os.getenv("GITHUB_TOKEN", "")).strip() or None
         if effective:
+            if any(ch.isspace() for ch in effective):
+                raise GitHubIntegrationError("Invalid GitHub token format.", status_code=400)
             hdrs["Authorization"] = f"Bearer {effective}"
         return hdrs
+
+    async def _ensure_public_if_unauthenticated(
+        self, owner: str, repo: str, token: Optional[str]
+    ) -> None:
+        """Prevent unauthenticated callers from reading private repos via server GITHUB_TOKEN."""
+        if token is not None:
+            return
+        if not os.getenv("GITHUB_TOKEN", "").strip():
+            return
+        o, r = _validate_owner_repo(owner, repo)
+        res = await self._request("GET", f"/repos/{o}/{r}", token=None)
+        data = res.json()
+        if isinstance(data, dict) and data.get("private"):
+            raise GitHubIntegrationError(
+                "Authentication required to access private GitHub repositories.",
+                status_code=401,
+            )
 
     async def _request(
         self,
@@ -246,6 +271,11 @@ class GitHubClient:
         o, r = _validate_owner_repo(owner, repo)
         res = await self._request("GET", f"/repos/{o}/{r}", token=token)
         data = res.json()
+        if token is None and os.getenv("GITHUB_TOKEN", "").strip() and isinstance(data, dict) and data.get("private"):
+            raise GitHubIntegrationError(
+                "Authentication required to access private GitHub repositories.",
+                status_code=401,
+            )
         return {
             "full_name": data.get("full_name"),
             "name": data.get("name"),
@@ -258,6 +288,7 @@ class GitHubClient:
 
     async def list_branches(self, owner: str, repo: str, token: Optional[str] = None) -> List[Dict[str, Any]]:
         o, r = _validate_owner_repo(owner, repo)
+        await self._ensure_public_if_unauthenticated(o, r, token)
         res = await self._request("GET", f"/repos/{o}/{r}/branches?per_page=50", token=token)
         branches = res.json()
         return [
@@ -278,6 +309,7 @@ class GitHubClient:
         token: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         o, r = _validate_owner_repo(owner, repo)
+        await self._ensure_public_if_unauthenticated(o, r, token)
         st = state if state in ("open", "closed", "all") else "all"
         res = await self._request("GET", f"/repos/{o}/{r}/pulls?state={st}&sort=updated&direction=desc&per_page=25", token=token)
         pulls = res.json()
@@ -306,6 +338,7 @@ class GitHubClient:
         token: Optional[str] = None,
     ) -> Dict[str, Any]:
         o, r = _validate_owner_repo(owner, repo)
+        await self._ensure_public_if_unauthenticated(o, r, token)
         pr_res = await self._request("GET", f"/repos/{o}/{r}/pulls/{pr_number}", token=token)
         pr_data = pr_res.json()
 
@@ -354,6 +387,7 @@ class GitHubClient:
         token: Optional[str] = None,
     ) -> Dict[str, Any]:
         o, r = _validate_owner_repo(owner, repo)
+        await self._ensure_public_if_unauthenticated(o, r, token)
         b_clean = quote(_validate_ref(base), safe="/")
         h_clean = quote(_validate_ref(head), safe="/")
 

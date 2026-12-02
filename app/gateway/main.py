@@ -1,21 +1,26 @@
 import json
 import os
+import re
+import secrets
 import sys
 import tempfile
+import threading
 import time
+import uuid
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Literal, Optional
+from urllib.parse import quote, urlparse
 
-from fastapi import Cookie, FastAPI, File, Form, HTTPException, Query, Response, UploadFile
+from fastapi import Body, Cookie, FastAPI, File, Form, HTTPException, Path as ApiPath, Query, Response, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from starlette.requests import Request
 
 try:
-    from prometheus_client import Counter, Gauge, Histogram, make_asgi_app
+    from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
     HAS_PROMETHEUS = True
 except ImportError:
     HAS_PROMETHEUS = False
@@ -38,6 +43,15 @@ ROOT_DIR = _resolve_root_dir()
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from deploymind_core.auth import (
+    OPERATOR_SESSION_COOKIE,
+    OperatorSessionStore,
+    is_secure_cookie_request,
+    require_deployment_operator,
+    resolve_principal,
+    token_auth_configured,
+    verify_api_token,
+)
 from deploymind_core.canary import CanaryController, CanaryRolloutConfig, CanaryState
 from deploymind_core.change_analyzer import ChangeAnalyzer
 from deploymind_core.dependency_analyzer import DependencyAnalyzer
@@ -126,7 +140,9 @@ if HAS_PROMETHEUS:
 
         return response
 
-    app.mount("/metrics", make_asgi_app())
+    @app.get("/metrics", include_in_schema=False)
+    def prometheus_metrics():
+        return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 TASK_SERVICE_URL = os.getenv("TASK_SERVICE_URL", "http://task_service:8001").rstrip("/")
 CANARY_TASK_SERVICE_URL = os.getenv("CANARY_TASK_SERVICE_URL", "").strip().rstrip("/") or None
@@ -140,6 +156,39 @@ canary_controller = CanaryController(
 )
 
 github_session_store = GitHubSessionStore()
+operator_session_store = OperatorSessionStore()
+
+_SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_SAFE_GH_SLUG_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,100}$")
+_analysis_verdicts: Dict[str, Dict[str, Any]] = {}
+_analysis_verdicts_lock = threading.Lock()
+
+
+def _record_analysis_verdict(report: Dict[str, Any]) -> str:
+    aid = str(uuid.uuid4())[:12]
+    report["analysis_id"] = aid
+    entry = {
+        "final_decision": report.get("final_decision"),
+        "risk_score": report.get("risk_score"),
+        "risk_level": report.get("risk_level"),
+        "reason": report.get("reason", ""),
+        "analysis_scope": report.get("analysis_scope"),
+        "created_at": time.time(),
+    }
+    with _analysis_verdicts_lock:
+        if len(_analysis_verdicts) >= 200:
+            oldest = min(_analysis_verdicts.keys(), key=lambda k: _analysis_verdicts[k]["created_at"])
+            _analysis_verdicts.pop(oldest, None)
+        _analysis_verdicts[aid] = entry
+    return aid
+
+
+def _validated_frontend_url() -> str:
+    raw = os.getenv("FRONTEND_URL", "http://localhost:5173").strip().rstrip("/")
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return "http://localhost:5173"
+    return raw
 
 
 def _get_github_client() -> GitHubClient:
@@ -151,16 +200,36 @@ def _resolve_session_token(deploymind_gh_sid: Optional[str]) -> Optional[str]:
     return sess.access_token if sess else None
 
 
+class OperatorLoginRequest(BaseModel):
+    token: str = Field(..., min_length=1, max_length=256)
+
+
 class GitHubTokenConnectRequest(BaseModel):
-    token: str = Field(..., min_length=8, description="Scoped GitHub Personal Access Token (stored backend-only)")
+    token: str = Field(..., min_length=8, max_length=256, description="Scoped GitHub Personal Access Token (stored backend-only)")
+
+    @field_validator("token")
+    @classmethod
+    def _validate_token(cls, v: str) -> str:
+        cleaned = v.strip()
+        if len(cleaned) < 8 or any(ch.isspace() for ch in cleaned):
+            raise ValueError("GitHub token must be at least 8 characters with no whitespace.")
+        return cleaned
 
 
 class GitHubAnalyzeRequest(BaseModel):
-    owner: str = Field(..., min_length=1)
-    repo: str = Field(..., min_length=1)
-    pr_number: Optional[int] = Field(default=None, ge=1)
-    base_branch: Optional[str] = None
-    head_branch: Optional[str] = None
+    owner: str = Field(..., min_length=1, max_length=100)
+    repo: str = Field(..., min_length=1, max_length=100)
+    pr_number: Optional[int] = Field(default=None, ge=1, le=10_000_000)
+    base_branch: Optional[str] = Field(default=None, min_length=1, max_length=200)
+    head_branch: Optional[str] = Field(default=None, min_length=1, max_length=200)
+
+    @field_validator("owner", "repo")
+    @classmethod
+    def _validate_slug(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not _SAFE_GH_SLUG_RE.match(cleaned):
+            raise ValueError("Invalid GitHub owner or repository name.")
+        return cleaned
 
 
 def _sync_canary_prom_metrics(prev_state: Optional[CanaryState] = None) -> None:
@@ -172,14 +241,32 @@ def _sync_canary_prom_metrics(prev_state: Optional[CanaryState] = None) -> None:
 
 
 class TaskRequest(BaseModel):
-    title: Optional[str] = None
+    title: Optional[str] = Field(default=None, max_length=200)
     payload: Optional[dict] = None
+
+    @field_validator("title")
+    @classmethod
+    def _validate_title(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Task title must not be empty or whitespace only.")
+        return cleaned
+
+    @field_validator("payload")
+    @classmethod
+    def _validate_payload(cls, v: Optional[dict]) -> Optional[dict]:
+        if v is not None and len(json.dumps(v)) > 65536:
+            raise ValueError("Task payload exceeds 64 KB size limit.")
+        return v
 
 
 class AnalyzeRequest(BaseModel):
     diff_text: str = Field(
         ...,
         min_length=1,
+        max_length=2_000_000,
         description="Unified or git diff text describing the proposed code change",
     )
     execute_validations: bool = Field(
@@ -190,15 +277,37 @@ class AnalyzeRequest(BaseModel):
 
 class CanaryDeployRequest(BaseModel):
     initial_weight: int = Field(default=10, ge=1, le=100)
-    steps: Optional[List[int]] = None
+    steps: Optional[List[int]] = Field(default=None, min_length=1, max_length=10)
     step_interval_seconds: float = Field(default=2.5, ge=0.2, le=60.0)
     max_error_rate_pct: float = Field(default=5.0, ge=0.0, le=100.0)
     max_latency_ms: float = Field(default=1500.0, ge=50.0, le=30000.0)
     auto_progress: bool = True
-    risk_score: Optional[float] = None
-    risk_level: Optional[str] = None
-    decision: str = "CANARY"
-    decision_reason: str = ""
+    risk_score: Optional[float] = Field(default=None, ge=0.0, le=100.0)
+    risk_level: Optional[Literal["LOW", "MEDIUM", "HIGH"]] = None
+    decision: Literal["SAFE", "CANARY", "BLOCKED"] = "CANARY"
+    decision_reason: str = Field(default="", max_length=1000)
+    analysis_id: Optional[str] = Field(default=None, max_length=64)
+
+    @field_validator("steps")
+    @classmethod
+    def _validate_steps(cls, v: Optional[List[int]]) -> Optional[List[int]]:
+        if v is None:
+            return None
+        for step in v:
+            if step < 1 or step > 100:
+                raise ValueError("Each canary traffic step must be between 1 and 100.")
+        if len(set(v)) != len(v):
+            raise ValueError("Canary steps must not contain duplicate weights.")
+        if v != sorted(v):
+            raise ValueError("Canary steps must be strictly increasing.")
+        return v
+
+    @field_validator("risk_level", "decision", mode="before")
+    @classmethod
+    def _normalize_upper(cls, v: Optional[str]) -> Optional[str]:
+        if isinstance(v, str):
+            return v.strip().upper()
+        return v
 
 
 class CanaryProbeRequest(BaseModel):
@@ -207,8 +316,8 @@ class CanaryProbeRequest(BaseModel):
 
 class CanaryFaultRequest(BaseModel):
     unhealthy: bool = False
-    error_rate: float = 0.0
-    latency_ms: int = 0
+    error_rate: float = Field(default=0.0, ge=0.0, le=1.0)
+    latency_ms: int = Field(default=0, ge=0, le=30000)
 
 
 @app.get("/")
@@ -267,6 +376,7 @@ async def analyze_deployment(req: AnalyzeRequest):
                 else "CANARY_TASK_SERVICE_URL is not configured; local canary execution requires a canary upstream container."
             ),
         }
+        _record_analysis_verdict(report)
         return report
 
     return await run_in_threadpool(_run)
@@ -400,9 +510,91 @@ async def analyze_project_archive(
                 "Live traffic splitting runs only against connected DeployMind runtime targets."
             ),
         }
+        _record_analysis_verdict(report)
         return report
 
     return await run_in_threadpool(_run_external)
+
+
+# ─── Operator Authentication & Session Endpoints ───────────────────────────
+@app.get("/auth/status")
+async def get_auth_status(request: Request):
+    """Return current operator authentication and role authorization status (never exposes secrets)."""
+    principal = None
+    try:
+        principal = resolve_principal(request, operator_session_store, github_session_store)
+    except HTTPException:
+        principal = None
+    allowed_gh = bool(os.getenv("DEPLOYMIND_ALLOWED_GITHUB_USERS", "").strip()) or (
+        os.getenv("DEPLOYMIND_GITHUB_OAUTH_OPERATOR", "false").strip().lower() == "true"
+    )
+    base = {
+        "token_auth_configured": token_auth_configured(),
+        "github_operator_configured": allowed_gh,
+    }
+    if principal is None:
+        return {
+            **base,
+            "authenticated": False,
+            "subject": None,
+            "role": None,
+            "can_deploy": False,
+            "auth_method": None,
+        }
+    return {**base, **principal.to_public_dict()}
+
+
+@app.post("/auth/login")
+async def operator_login(
+    req: OperatorLoginRequest,
+    request: Request,
+    response: Response,
+    deploymind_op_sid: Optional[str] = Cookie(default=None),
+):
+    """Exchange an operator/admin/viewer token for an HttpOnly session cookie."""
+    verified = verify_api_token(req.token)
+    if not verified:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid DeployMind operator token.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    subject, role = verified
+    operator_session_store.revoke_session(deploymind_op_sid)
+    sess = operator_session_store.create_session(subject=subject, role=role)
+    response.set_cookie(
+        key=OPERATOR_SESSION_COOKIE,
+        value=sess.session_id,
+        httponly=True,
+        samesite="lax",
+        secure=is_secure_cookie_request(request),
+        path="/",
+        max_age=operator_session_store.ttl_seconds,
+    )
+    return {
+        "authenticated": True,
+        "subject": sess.subject,
+        "role": sess.role,
+        "can_deploy": sess.role in ("operator", "admin"),
+        "auth_method": "operator_session",
+    }
+
+
+@app.post("/auth/logout")
+async def operator_logout(
+    request: Request,
+    response: Response,
+    deploymind_op_sid: Optional[str] = Cookie(default=None),
+):
+    operator_session_store.revoke_session(deploymind_op_sid)
+    response.delete_cookie(
+        key=OPERATOR_SESSION_COOKIE,
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=is_secure_cookie_request(request),
+    )
+    return {"authenticated": False, "subject": None, "role": None, "can_deploy": False, "auth_method": None}
 
 
 # ─── GitHub OAuth / Session & Repository Analysis Endpoints ────────────────
@@ -419,7 +611,7 @@ async def get_github_status(deploymind_gh_sid: Optional[str] = Cookie(default=No
 
 
 @app.get("/github/oauth/login")
-async def github_oauth_login(mode: str = Query(default="redirect")):
+async def github_oauth_login(mode: Literal["redirect", "json"] = Query(default="redirect")):
     """Initiate backend GitHub OAuth 2.0 flow cleanly with single-use CSRF state."""
     gh = _get_github_client()
     state = github_session_store.issue_oauth_state()
@@ -435,14 +627,17 @@ async def github_oauth_login(mode: str = Query(default="redirect")):
 
 @app.get("/github/oauth/callback")
 async def github_oauth_callback(
-    code: Optional[str] = None,
-    state: Optional[str] = None,
-    error: Optional[str] = None,
+    request: Request,
+    code: Optional[str] = Query(default=None, max_length=256),
+    state: Optional[str] = Query(default=None, max_length=256),
+    error: Optional[str] = Query(default=None, max_length=200),
+    deploymind_gh_sid: Optional[str] = Cookie(default=None),
 ):
     """Exchange OAuth code on the backend, create HttpOnly session cookie, redirect cleanly."""
-    frontend_redirect = os.getenv("FRONTEND_URL", "http://localhost:5173").rstrip("/")
+    frontend_redirect = _validated_frontend_url()
     if error:
-        return RedirectResponse(url=f"{frontend_redirect}/?github_error={error}#risk", status_code=302)
+        safe_err = quote(error[:200], safe="")
+        return RedirectResponse(url=f"{frontend_redirect}/?github_error={safe_err}#risk", status_code=302)
     if not code or not github_session_store.consume_oauth_state(state):
         raise HTTPException(status_code=400, detail="Invalid or expired GitHub OAuth CSRF state parameter.")
 
@@ -453,6 +648,7 @@ async def github_oauth_callback(
     except GitHubIntegrationError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc))
 
+    github_session_store.revoke_session(deploymind_gh_sid)
     sess = github_session_store.create_session(access_token=token, auth_method="oauth", user=user)
     resp = RedirectResponse(url=f"{frontend_redirect}/?github_connected=1#risk", status_code=302)
     resp.set_cookie(
@@ -460,6 +656,7 @@ async def github_oauth_callback(
         value=sess.session_id,
         httponly=True,
         samesite="lax",
+        secure=is_secure_cookie_request(request),
         path="/",
         max_age=github_session_store.ttl_seconds,
     )
@@ -469,17 +666,20 @@ async def github_oauth_callback(
 @app.post("/github/session/connect")
 async def connect_github_pat_session(
     req: GitHubTokenConnectRequest,
+    request: Request,
     response: Response,
+    deploymind_gh_sid: Optional[str] = Cookie(default=None),
 ):
     """Authenticate a developer session on the backend using a PAT stored exclusively server-side."""
     gh = _get_github_client()
     try:
-        user = await gh.get_user(req.token.strip())
+        user = await gh.get_user(req.token)
     except GitHubIntegrationError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc))
 
+    github_session_store.revoke_session(deploymind_gh_sid)
     sess = github_session_store.create_session(
-        access_token=req.token.strip(),
+        access_token=req.token,
         auth_method="pat",
         user=user,
     )
@@ -488,6 +688,7 @@ async def connect_github_pat_session(
         value=sess.session_id,
         httponly=True,
         samesite="lax",
+        secure=is_secure_cookie_request(request),
         path="/",
         max_age=github_session_store.ttl_seconds,
     )
@@ -497,17 +698,24 @@ async def connect_github_pat_session(
 @app.delete("/github/session")
 @app.post("/github/session/disconnect")
 async def disconnect_github_session(
+    request: Request,
     response: Response,
     deploymind_gh_sid: Optional[str] = Cookie(default=None),
 ):
     github_session_store.revoke_session(deploymind_gh_sid)
-    response.delete_cookie(key=GITHUB_SESSION_COOKIE, path="/")
+    response.delete_cookie(
+        key=GITHUB_SESSION_COOKIE,
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=is_secure_cookie_request(request),
+    )
     return {"authenticated": False, "auth_method": None, "user": None}
 
 
 @app.get("/github/repos")
 async def list_github_repos(
-    owner: Optional[str] = Query(default=None),
+    owner: Optional[str] = Query(default=None, min_length=1, max_length=100),
     deploymind_gh_sid: Optional[str] = Cookie(default=None),
 ):
     token = _resolve_session_token(deploymind_gh_sid)
@@ -521,8 +729,8 @@ async def list_github_repos(
 
 @app.get("/github/repos/{owner}/{repo}/branches")
 async def list_github_branches(
-    owner: str,
-    repo: str,
+    owner: str = ApiPath(..., pattern=r"^[A-Za-z0-9_.\-]{1,100}$"),
+    repo: str = ApiPath(..., pattern=r"^[A-Za-z0-9_.\-]{1,100}$"),
     deploymind_gh_sid: Optional[str] = Cookie(default=None),
 ):
     token = _resolve_session_token(deploymind_gh_sid)
@@ -537,9 +745,9 @@ async def list_github_branches(
 
 @app.get("/github/repos/{owner}/{repo}/pulls")
 async def list_github_pulls(
-    owner: str,
-    repo: str,
-    state: str = Query(default="all"),
+    owner: str = ApiPath(..., pattern=r"^[A-Za-z0-9_.\-]{1,100}$"),
+    repo: str = ApiPath(..., pattern=r"^[A-Za-z0-9_.\-]{1,100}$"),
+    state: Literal["open", "closed", "all"] = Query(default="all"),
     deploymind_gh_sid: Optional[str] = Cookie(default=None),
 ):
     token = _resolve_session_token(deploymind_gh_sid)
@@ -553,10 +761,10 @@ async def list_github_pulls(
 
 @app.get("/github/repos/{owner}/{repo}/compare")
 async def compare_github_branches(
-    owner: str,
-    repo: str,
-    base: str = Query(...),
-    head: str = Query(...),
+    owner: str = ApiPath(..., pattern=r"^[A-Za-z0-9_.\-]{1,100}$"),
+    repo: str = ApiPath(..., pattern=r"^[A-Za-z0-9_.\-]{1,100}$"),
+    base: str = Query(..., min_length=1, max_length=200),
+    head: str = Query(..., min_length=1, max_length=200),
     deploymind_gh_sid: Optional[str] = Cookie(default=None),
 ):
     token = _resolve_session_token(deploymind_gh_sid)
@@ -653,6 +861,7 @@ async def analyze_github_change(
                         "Repository code was never executed locally."
                     ),
                 }
+                _record_analysis_verdict(report)
                 return report
 
             return await run_in_threadpool(_run_analysis)
@@ -671,9 +880,31 @@ async def get_canary_status():
 
 
 @app.post("/canary/deploy")
-async def start_canary_deploy(req: CanaryDeployRequest):
+async def start_canary_deploy(req: CanaryDeployRequest, request: Request):
     """Begin real weighted canary deployment across stable and canary containers."""
-    if req.decision.upper() == "BLOCKED":
+    principal = require_deployment_operator(request, operator_session_store, github_session_store)
+
+    effective_decision = req.decision.upper()
+    effective_risk_score = req.risk_score
+    effective_risk_level = req.risk_level.upper() if req.risk_level else None
+    effective_reason = req.decision_reason
+
+    if req.analysis_id:
+        with _analysis_verdicts_lock:
+            recorded = _analysis_verdicts.get(req.analysis_id)
+        if recorded is None:
+            raise HTTPException(status_code=404, detail="Referenced analysis_id was not found or expired.")
+        if recorded.get("analysis_scope") == "external_project":
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot deploy canary for an external static-only analysis; canary applies to DeployMind runtime targets.",
+            )
+        effective_decision = str(recorded.get("final_decision") or "BLOCKED").upper()
+        effective_risk_score = recorded.get("risk_score")
+        effective_risk_level = str(recorded.get("risk_level") or "HIGH").upper()
+        effective_reason = str(recorded.get("reason") or effective_reason)
+
+    if effective_decision == "BLOCKED":
         raise HTTPException(
             status_code=409,
             detail="Cannot deploy canary: DecisionEngine verdict is BLOCKED.",
@@ -683,21 +914,21 @@ async def start_canary_deploy(req: CanaryDeployRequest):
     if not steps:
         steps = (
             [5, 15, 50, 100]
-            if (req.risk_level or "").upper() == "HIGH"
+            if (effective_risk_level or "") == "HIGH"
             else [req.initial_weight, 25, 50, 100]
         )
 
     cfg = CanaryRolloutConfig(
-        initial_weight=req.initial_weight,
+        initial_weight=steps[0] if req.steps else req.initial_weight,
         steps=steps,
         step_interval_seconds=req.step_interval_seconds,
         max_error_rate_pct=req.max_error_rate_pct,
         max_latency_ms=req.max_latency_ms,
         auto_progress=req.auto_progress,
-        risk_score=req.risk_score,
-        risk_level=req.risk_level,
-        decision=req.decision,
-        decision_reason=req.decision_reason,
+        risk_score=effective_risk_score,
+        risk_level=effective_risk_level,
+        decision=effective_decision,
+        decision_reason=f"[operator:{principal.subject}] {effective_reason}".strip(),
     )
     try:
         status = await canary_controller.start_rollout(cfg)
@@ -710,8 +941,9 @@ async def start_canary_deploy(req: CanaryDeployRequest):
 
 
 @app.post("/canary/promote")
-async def promote_canary_stage():
+async def promote_canary_stage(request: Request):
     """Advance canary rollout to the next traffic stage or complete full promotion."""
+    require_deployment_operator(request, operator_session_store, github_session_store)
     try:
         status = canary_controller.promote_step()
         _sync_canary_prom_metrics()
@@ -721,25 +953,32 @@ async def promote_canary_stage():
 
 
 @app.post("/canary/rollback")
-async def rollback_canary(reason: Optional[str] = "Manual rollback requested from control plane."):
+async def rollback_canary(
+    request: Request,
+    reason: Optional[str] = Query(default="Manual rollback requested from control plane.", min_length=1, max_length=500),
+):
     """Immediately revert 100% traffic to stable version and archive rollback history."""
+    principal = require_deployment_operator(request, operator_session_store, github_session_store)
     prev = canary_controller.state
-    status = canary_controller.rollback(reason or "Manual rollback triggered.")
+    clean_reason = (reason or "Manual rollback triggered.").strip()
+    status = canary_controller.rollback(f"[{principal.subject}] {clean_reason}")
     _sync_canary_prom_metrics(prev)
     return status
 
 
 @app.post("/canary/reset")
-async def reset_canary_state():
+async def reset_canary_state(request: Request):
     """Return canary controller to IDLE (0% canary / 100% stable) while preserving history."""
+    require_deployment_operator(request, operator_session_store, github_session_store)
     status = canary_controller.reset()
     _sync_canary_prom_metrics()
     return status
 
 
 @app.post("/canary/probe")
-async def send_canary_probe_traffic(req: CanaryProbeRequest):
+async def send_canary_probe_traffic(req: CanaryProbeRequest, request: Request):
     """Send live GET /tasks requests through the weighted router to observe real stable/canary distribution."""
+    require_deployment_operator(request, operator_session_store, github_session_store)
     results = []
     async with httpx.AsyncClient(timeout=5.0) as client:
         for _ in range(req.count):
@@ -782,13 +1021,22 @@ async def send_canary_probe_traffic(req: CanaryProbeRequest):
 
 
 @app.post("/canary/fault")
-async def toggle_canary_fault(req: CanaryFaultRequest):
+async def toggle_canary_fault(req: CanaryFaultRequest, request: Request):
     """Proxy fault simulation toggle to local canary instance (when test controls are enabled)."""
+    require_deployment_operator(request, operator_session_store, github_session_store)
     if not CANARY_TASK_SERVICE_URL:
         raise HTTPException(status_code=503, detail="Canary upstream URL not configured.")
+    headers: Dict[str, str] = {}
+    internal_tok = os.getenv("INTERNAL_CONTROL_TOKEN", "").strip()
+    if internal_tok:
+        headers["X-Internal-Token"] = internal_tok
     async with httpx.AsyncClient(timeout=5.0) as client:
         try:
-            res = await client.post(f"{CANARY_TASK_SERVICE_URL}/canary/fault", json=req.model_dump())
+            res = await client.post(
+                f"{CANARY_TASK_SERVICE_URL}/canary/fault",
+                json=req.model_dump(),
+                headers=headers,
+            )
             return Response(
                 content=res.content,
                 status_code=res.status_code,
@@ -870,5 +1118,5 @@ async def list_tasks():
 
 
 @app.post("/tasks/{task_id}/process")
-async def process_task(task_id: str):
+async def process_task(task_id: str = ApiPath(..., pattern=r"^[A-Za-z0-9_-]{1,64}$")):
     return await _proxy_task_request("POST", f"/tasks/{task_id}/process")

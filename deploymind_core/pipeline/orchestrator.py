@@ -104,38 +104,64 @@ class DeployMindPipeline:
                     if run_health_checks:
                         res = run_health_checks(service_urls=resolved_service_urls)
                         validation_results["health_checks"] = res.get("status", "FAIL")
-                        validation_details["health_checks"] = res
+                        validation_details["health_checks"] = {**res, "check_type": "runtime", "executed": True}
                     else:
-                        validation_results["health_checks"] = "FAIL"
-                        validation_details["health_checks"] = {"status": "FAIL", "error": "health_checks module unavailable"}
+                        validation_results["health_checks"] = "NOT_EXECUTED"
+                        validation_details["health_checks"] = {
+                            "status": "NOT_EXECUTED",
+                            "check_type": "runtime",
+                            "executed": False,
+                            "error": "health_checks module unavailable",
+                        }
                 elif val == "api_tests":
                     if run_api_tests:
                         res = run_api_tests(gateway_url=gateway_url)
                         validation_results["api_tests"] = res.get("status", "FAIL")
-                        validation_details["api_tests"] = res
+                        validation_details["api_tests"] = {**res, "check_type": "runtime", "executed": True}
                     else:
-                        validation_results["api_tests"] = "FAIL"
-                        validation_details["api_tests"] = {"status": "FAIL", "error": "api_tests module unavailable"}
+                        validation_results["api_tests"] = "NOT_EXECUTED"
+                        validation_details["api_tests"] = {
+                            "status": "NOT_EXECUTED",
+                            "check_type": "runtime",
+                            "executed": False,
+                            "error": "api_tests module unavailable",
+                        }
                 elif val == "dependency_validation":
                     if run_health_checks:
                         res = run_health_checks(service_urls=resolved_service_urls)
                         validation_results["dependency_validation"] = res.get("status", "FAIL")
-                        validation_details["dependency_validation"] = res
+                        validation_details["dependency_validation"] = {**res, "check_type": "runtime", "executed": True}
                     else:
-                        validation_results["dependency_validation"] = "FAIL"
-                        validation_details["dependency_validation"] = {"status": "FAIL", "error": "health_checks module unavailable"}
+                        validation_results["dependency_validation"] = "NOT_EXECUTED"
+                        validation_details["dependency_validation"] = {
+                            "status": "NOT_EXECUTED",
+                            "check_type": "runtime",
+                            "executed": False,
+                            "error": "health_checks module unavailable",
+                        }
                 elif val == "load_tests":
                     if run_load_test:
                         res = run_load_test(gateway_url=gateway_url, total_requests=5, concurrency=2)
                         validation_results["load_tests"] = res.get("status", "FAIL")
-                        validation_details["load_tests"] = res
+                        validation_details["load_tests"] = {**res, "check_type": "runtime", "executed": True}
                     else:
-                        validation_results["load_tests"] = "FAIL"
-                        validation_details["load_tests"] = {"status": "FAIL", "error": "load_tests module unavailable"}
+                        validation_results["load_tests"] = "NOT_EXECUTED"
+                        validation_details["load_tests"] = {
+                            "status": "NOT_EXECUTED",
+                            "check_type": "runtime",
+                            "executed": False,
+                            "error": "load_tests module unavailable",
+                        }
         else:
             for val in recommended:
-                validation_results[val] = "PASS"
-                validation_details[val] = {"status": "PASS", "mode": "dry_run"}
+                validation_results[val] = "NOT_EXECUTED"
+                validation_details[val] = {
+                    "status": "NOT_EXECUTED",
+                    "mode": "dry_run",
+                    "check_type": "runtime",
+                    "executed": False,
+                    "reason": "Live runtime validations were disabled (dry-run mode).",
+                }
 
         # Step 7: Decision Engine
         decision_engine = DecisionEngine()
@@ -143,14 +169,20 @@ class DeployMindPipeline:
             risk_assessment=risk_res,
             validation_results=validation_results,
             required_validations=recommended,
+            allow_static_only=False,
         ).to_dict()
 
+        executed_count = sum(
+            1 for det in validation_details.values() if isinstance(det, dict) and det.get("executed") is True
+        )
         pipeline_summary = {
             "total_changed_files": len(changed_files),
             "primary_changed_service": primary_service,
             "total_affected_services": len(affected_services),
-            "executed_validations_count": len(validation_results),
+            "executed_validations_count": executed_count,
             "validations_executed_live": execute_validations,
+            "static_checks_count": 0,
+            "runtime_checks_count": executed_count,
         }
 
         return PipelineReport(
@@ -169,6 +201,8 @@ class DeployMindPipeline:
             rollout_policy=decision_res.get("rollout_policy", {}),
             dependency_graph=dep_graph,
             summary=pipeline_summary,
+            analysis_scope="deploymind_cluster",
+            validation_mode="live_runtime" if execute_validations else "dry_run",
         )
 
 

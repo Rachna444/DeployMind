@@ -251,7 +251,18 @@ export interface GitHubAnalyzePayload {
   head_branch?: string
 }
 
+export interface OperatorAuthStatus {
+  token_auth_configured: boolean
+  github_operator_configured: boolean
+  authenticated: boolean
+  subject: string | null
+  role: 'viewer' | 'operator' | 'admin' | null
+  can_deploy: boolean
+  auth_method: 'bearer_token' | 'operator_session' | 'github_session' | null
+}
+
 export interface AnalysisReport {
+  analysis_id?: string
   changed_files: ChangedFile[]
   affected_services: string[]
   blast_radius: BlastRadiusResult
@@ -362,6 +373,7 @@ export interface CanaryDeployPayload {
   risk_level?: string
   decision: string
   decision_reason?: string
+  analysis_id?: string
 }
 
 export interface CanaryProbeResponse {
@@ -498,6 +510,9 @@ deleted file mode 100644
 // ─── Gateway API ───────────────────────────────────────────────────────────
 export const gatewayApi = {
   health: () => gatewayClient.get<ServiceHealth>('/health'),
+  authStatus: () => gatewayClient.get<OperatorAuthStatus>('/auth/status'),
+  authLogin: (token: string) => gatewayClient.post<OperatorAuthStatus>('/auth/login', { token }),
+  authLogout: () => gatewayClient.post<OperatorAuthStatus>('/auth/logout'),
   analyze: (payload: AnalyzeRequest) => gatewayClient.post<AnalysisReport>('/analyze', payload),
   architecture: () => gatewayClient.get<DependencyGraphResult>('/analyze/architecture'),
   createTask: (task: TaskCreate) => gatewayClient.post<Task>('/tasks', task),

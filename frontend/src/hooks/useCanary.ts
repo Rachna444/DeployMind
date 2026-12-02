@@ -4,6 +4,7 @@ import {
   gatewayApi,
   type AnalysisReport,
   type CanaryStatusResponse,
+  type OperatorAuthStatus,
 } from '../lib/api'
 
 export function useCanary() {
@@ -11,6 +12,19 @@ export function useCanary() {
   const [canaryLoading, setCanaryLoading] = useState<boolean>(false)
   const [canaryError, setCanaryError] = useState<string | null>(null)
   const [faultInjected, setFaultInjected] = useState<boolean>(false)
+  const [operatorAuth, setOperatorAuth] = useState<OperatorAuthStatus | null>(null)
+  const [authBusy, setAuthBusy] = useState<boolean>(false)
+  const [authError, setAuthError] = useState<string | null>(null)
+
+  const refreshAuth = useCallback(async () => {
+    try {
+      const res = await gatewayApi.authStatus()
+      setOperatorAuth(res.data)
+      return res.data
+    } catch {
+      return null
+    }
+  }, [])
 
   const refreshCanary = useCallback(async () => {
     try {
@@ -25,7 +39,37 @@ export function useCanary() {
 
   useEffect(() => {
     void refreshCanary()
-  }, [refreshCanary])
+    void refreshAuth()
+  }, [refreshCanary, refreshAuth])
+
+  const loginOperator = useCallback(async (token: string) => {
+    setAuthBusy(true)
+    setAuthError(null)
+    try {
+      const res = await gatewayApi.authLogin(token)
+      setOperatorAuth(res.data)
+      setCanaryError(null)
+      return true
+    } catch (err) {
+      setAuthError(extractApiError(err, 'Operator authentication failed'))
+      return false
+    } finally {
+      setAuthBusy(false)
+    }
+  }, [])
+
+  const logoutOperator = useCallback(async () => {
+    setAuthBusy(true)
+    setAuthError(null)
+    try {
+      const res = await gatewayApi.authLogout()
+      setOperatorAuth(res.data)
+    } catch (err) {
+      setAuthError(extractApiError(err, 'Failed to sign out operator session'))
+    } finally {
+      setAuthBusy(false)
+    }
+  }, [])
 
   // Poll at 1s strictly while a live rollout is IN_PROGRESS
   useEffect(() => {
@@ -67,6 +111,7 @@ export function useCanary() {
         risk_level: analysis.risk_level,
         decision: analysis.final_decision,
         decision_reason: analysis.reason,
+        analysis_id: analysis.analysis_id,
       })
       setCanaryStatus(res.data)
       return res.data
@@ -154,6 +199,12 @@ export function useCanary() {
     canaryLoading,
     canaryError,
     faultInjected,
+    operatorAuth,
+    authBusy,
+    authError,
+    refreshAuth,
+    loginOperator,
+    logoutOperator,
     refreshCanary,
     deployCanary,
     promoteCanary,
