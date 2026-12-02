@@ -9,7 +9,7 @@
  * Renders traffic split %, versions, health, telemetry, and rollout history
  * strictly from live Gateway responses (no fake progress bars or mock data).
  */
-import { useRef } from 'react'
+import { useRef, useState } from 'react'
 import { motion, useInView } from 'framer-motion'
 import {
   GitBranch,
@@ -25,8 +25,10 @@ import {
   Activity,
   History,
   Bug,
+  KeyRound,
+  LogOut,
 } from 'lucide-react'
-import type { AnalysisReport, CanaryStatusResponse } from '../lib/api'
+import type { AnalysisReport, CanaryStatusResponse, OperatorAuthStatus } from '../lib/api'
 
 interface DecisionSectionProps {
   analysis: AnalysisReport | null
@@ -37,6 +39,11 @@ interface DecisionSectionProps {
   canaryLoading: boolean
   canaryError: string | null
   faultInjected: boolean
+  operatorAuth: OperatorAuthStatus | null
+  authBusy: boolean
+  authError: string | null
+  onLoginOperator: (token: string) => Promise<boolean>
+  onLogoutOperator: () => Promise<void>
   onDeployCanary: (autoProgress?: boolean) => void
   onPromoteCanary: () => void
   onRollbackCanary: () => void
@@ -54,6 +61,11 @@ export default function DecisionSection({
   canaryLoading,
   canaryError,
   faultInjected,
+  operatorAuth,
+  authBusy,
+  authError,
+  onLoginOperator,
+  onLogoutOperator,
   onDeployCanary,
   onPromoteCanary,
   onRollbackCanary,
@@ -63,6 +75,7 @@ export default function DecisionSection({
 }: DecisionSectionProps) {
   const ref = useRef<HTMLElement>(null)
   const inView = useInView(ref, { once: true, amount: 0.05 })
+  const [operatorTokenInput, setOperatorTokenInput] = useState('')
 
   // Determine exact authoritative lifecycle display state
   const canaryState = canaryStatus?.state ?? 'IDLE'
@@ -230,8 +243,10 @@ export default function DecisionSection({
     : 0
 
   const isExternalProject = analysis?.analysis_scope === 'external_project'
+  const isAuthorizedOperator = Boolean(operatorAuth?.can_deploy)
 
   const canStartCanary =
+    isAuthorizedOperator &&
     Boolean(canaryStatus?.canary_configured) &&
     canaryState !== 'IN_PROGRESS' &&
     Boolean(analysis && analysis.final_decision === 'CANARY') &&
@@ -393,6 +408,90 @@ export default function DecisionSection({
                   ))}
                 </div>
 
+                {/* Operator Authorization Strip */}
+                <div style={{
+                  marginBottom: 14, padding: '10px 12px', borderRadius: 12,
+                  background: isAuthorizedOperator ? 'rgba(16,185,129,0.12)' : 'rgba(255,255,255,0.04)',
+                  border: `1px solid ${isAuthorizedOperator ? 'rgba(16,185,129,0.35)' : 'rgba(255,255,255,0.12)'}`,
+                  display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8,
+                }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11 }}>
+                    <KeyRound size={12} style={{ color: isAuthorizedOperator ? '#34d399' : '#fbbf24' }} />
+                    {isAuthorizedOperator ? (
+                      <span style={{ color: '#a7f3d0', fontWeight: 600 }}>
+                        Authorized ({operatorAuth?.role}: {operatorAuth?.subject})
+                      </span>
+                    ) : operatorAuth?.authenticated ? (
+                      <span style={{ color: '#fca5a5', fontWeight: 600 }}>
+                        Signed in as {operatorAuth.subject} (role: {operatorAuth.role}) — operator role required to deploy/rollback
+                      </span>
+                    ) : (
+                      <span style={{ color: '#fde68a', fontWeight: 600 }}>
+                        Operator sign-in required for canary deploy, promote, rollback &amp; reset
+                      </span>
+                    )}
+                  </div>
+
+                  {isAuthorizedOperator ? (
+                    operatorAuth?.auth_method === 'operator_session' && (
+                      <button
+                        type="button"
+                        disabled={authBusy}
+                        onClick={() => void onLogoutOperator()}
+                        style={{
+                          display: 'inline-flex', alignItems: 'center', gap: 5,
+                          padding: '5px 10px', borderRadius: 8,
+                          border: '1px solid rgba(255,255,255,0.2)',
+                          background: 'rgba(255,255,255,0.06)', color: 'white',
+                          fontSize: 11, fontWeight: 600, cursor: 'pointer',
+                        }}
+                      >
+                        <LogOut size={11} /> Lock
+                      </button>
+                    )
+                  ) : (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <input
+                        type="password"
+                        aria-label="Operator API token"
+                        placeholder="Operator token"
+                        value={operatorTokenInput}
+                        onChange={(e) => setOperatorTokenInput(e.target.value)}
+                        style={{
+                          padding: '5px 9px', borderRadius: 8,
+                          border: '1px solid rgba(255,255,255,0.2)',
+                          background: 'rgba(0,0,0,0.25)', color: 'white',
+                          fontSize: 11, width: 150,
+                        }}
+                      />
+                      <button
+                        id="operator-login-btn"
+                        type="button"
+                        disabled={authBusy || !operatorTokenInput.trim()}
+                        onClick={async () => {
+                          const ok = await onLoginOperator(operatorTokenInput.trim())
+                          if (ok) setOperatorTokenInput('')
+                        }}
+                        style={{
+                          padding: '5px 10px', borderRadius: 8, border: 'none',
+                          background: '#7c3aed', color: 'white',
+                          fontSize: 11, fontWeight: 700,
+                          cursor: authBusy || !operatorTokenInput.trim() ? 'not-allowed' : 'pointer',
+                          opacity: authBusy || !operatorTokenInput.trim() ? 0.6 : 1,
+                        }}
+                      >
+                        {authBusy ? 'Verifying…' : 'Unlock'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {authError && (
+                  <div style={{ marginBottom: 12, fontSize: 12, color: '#fca5a5', background: 'rgba(220,38,38,0.18)', padding: '8px 12px', borderRadius: 8 }}>
+                    {authError}
+                  </div>
+                )}
+
                 {/* Rollout Controls */}
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
                   {canaryState !== 'IN_PROGRESS' && (
@@ -420,12 +519,15 @@ export default function DecisionSection({
                       <button
                         id="promote-canary-btn"
                         type="button"
-                        disabled={canaryLoading}
+                        disabled={canaryLoading || !isAuthorizedOperator}
                         onClick={onPromoteCanary}
                         style={{
                           display: 'inline-flex', alignItems: 'center', gap: 6,
                           padding: '9px 14px', borderRadius: 10, border: 'none',
-                          background: '#059669', color: 'white', fontSize: 12, fontWeight: 700, cursor: 'pointer',
+                          background: isAuthorizedOperator ? '#059669' : 'rgba(255,255,255,0.08)',
+                          color: isAuthorizedOperator ? 'white' : 'var(--ink-4)',
+                          fontSize: 12, fontWeight: 700,
+                          cursor: isAuthorizedOperator && !canaryLoading ? 'pointer' : 'not-allowed',
                         }}
                       >
                         <FastForward size={13} /> Promote Step
@@ -434,12 +536,15 @@ export default function DecisionSection({
                       <button
                         id="rollback-canary-btn"
                         type="button"
-                        disabled={canaryLoading}
+                        disabled={canaryLoading || !isAuthorizedOperator}
                         onClick={onRollbackCanary}
                         style={{
                           display: 'inline-flex', alignItems: 'center', gap: 6,
                           padding: '9px 14px', borderRadius: 10, border: 'none',
-                          background: '#dc2626', color: 'white', fontSize: 12, fontWeight: 700, cursor: 'pointer',
+                          background: isAuthorizedOperator ? '#dc2626' : 'rgba(255,255,255,0.08)',
+                          color: isAuthorizedOperator ? 'white' : 'var(--ink-4)',
+                          fontSize: 12, fontWeight: 700,
+                          cursor: isAuthorizedOperator && !canaryLoading ? 'pointer' : 'not-allowed',
                         }}
                       >
                         <RotateCcw size={13} /> Rollback Now
@@ -448,13 +553,16 @@ export default function DecisionSection({
                       <button
                         id="probe-canary-btn"
                         type="button"
-                        disabled={canaryLoading}
+                        disabled={canaryLoading || !isAuthorizedOperator}
                         onClick={onProbeCanary}
                         style={{
                           display: 'inline-flex', alignItems: 'center', gap: 6,
                           padding: '9px 12px', borderRadius: 10,
                           border: '1px solid rgba(255,255,255,0.2)',
-                          background: 'rgba(255,255,255,0.06)', color: 'white', fontSize: 12, fontWeight: 600, cursor: 'pointer',
+                          background: 'rgba(255,255,255,0.06)',
+                          color: isAuthorizedOperator ? 'white' : 'var(--ink-4)',
+                          fontSize: 12, fontWeight: 600,
+                          cursor: isAuthorizedOperator && !canaryLoading ? 'pointer' : 'not-allowed',
                         }}
                       >
                         <Activity size={13} /> Send 10 Live Reqs
@@ -466,14 +574,16 @@ export default function DecisionSection({
                     <button
                       id="toggle-fault-btn"
                       type="button"
+                      disabled={!isAuthorizedOperator}
                       onClick={() => onToggleFault(!faultInjected)}
                       style={{
                         display: 'inline-flex', alignItems: 'center', gap: 6,
                         padding: '9px 12px', borderRadius: 10,
                         border: `1px solid ${faultInjected ? '#f87171' : 'rgba(255,255,255,0.16)'}`,
                         background: faultInjected ? 'rgba(220,38,38,0.25)' : 'rgba(255,255,255,0.04)',
-                        color: faultInjected ? '#fecaca' : 'var(--ink-5)',
-                        fontSize: 12, fontWeight: 600, cursor: 'pointer',
+                        color: !isAuthorizedOperator ? 'var(--ink-4)' : faultInjected ? '#fecaca' : 'var(--ink-5)',
+                        fontSize: 12, fontWeight: 600,
+                        cursor: isAuthorizedOperator ? 'pointer' : 'not-allowed',
                       }}
                     >
                       <Bug size={13} /> {faultInjected ? 'Restore Canary Health' : 'Simulate Canary Fault'}
@@ -484,12 +594,15 @@ export default function DecisionSection({
                     <button
                       id="reset-canary-btn"
                       type="button"
+                      disabled={!isAuthorizedOperator}
                       onClick={onResetCanary}
                       style={{
                         padding: '9px 12px', borderRadius: 10,
                         border: '1px solid rgba(255,255,255,0.16)',
-                        background: 'rgba(255,255,255,0.05)', color: 'white',
-                        fontSize: 12, fontWeight: 600, cursor: 'pointer',
+                        background: 'rgba(255,255,255,0.05)',
+                        color: isAuthorizedOperator ? 'white' : 'var(--ink-4)',
+                        fontSize: 12, fontWeight: 600,
+                        cursor: isAuthorizedOperator ? 'pointer' : 'not-allowed',
                       }}
                     >
                       Reset to Idle (100% Stable)

@@ -2,12 +2,12 @@ import os
 import time
 from typing import Any, Dict
 
-from fastapi import Body, FastAPI
+from fastapi import Body, FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 
 try:
-    from prometheus_client import Counter, Histogram, make_asgi_app
+    from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
     HAS_PROMETHEUS = True
 except ImportError:
     HAS_PROMETHEUS = False
@@ -61,7 +61,9 @@ if HAS_PROMETHEUS:
 
         return response
 
-    app.mount("/metrics", make_asgi_app())
+    @app.get("/metrics", include_in_schema=False)
+    def prometheus_metrics():
+        return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
 @app.get("/")

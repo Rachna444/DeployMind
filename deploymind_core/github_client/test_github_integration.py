@@ -228,6 +228,39 @@ class TestGitHubBackendIntegration(unittest.TestCase):
             post_disc = self.client.get("/github/status")
             self.assertFalse(post_disc.json()["authenticated"])
 
+    def test_github_session_rbac_and_token_redaction(self):
+        store = GitHubSessionStore()
+        sess = store.create_session("gho_secret_abc_123456", "oauth", {"login": "octo-dev"})
+        self.assertNotIn("gho_secret_abc_123456", repr(sess))
+        self.assertNotIn("gho_secret_abc_123456", json.dumps(sess.to_public_dict()))
+
+        with patch.object(gateway_main, "_get_github_client", return_value=self.gh_client):
+            conn = self.client.post("/github/session/connect", json={"token": "pat_valid_secret_123"})
+            self.assertEqual(conn.status_code, 200)
+
+            # Without DEPLOYMIND_ALLOWED_GITHUB_USERS allowlist, GitHub user is viewer (403 on deploy)
+            with patch.dict(os.environ, {"DEPLOYMIND_ALLOWED_GITHUB_USERS": ""}, clear=False):
+                auth_res = self.client.get("/auth/status")
+                self.assertTrue(auth_res.json()["authenticated"])
+                self.assertEqual(auth_res.json()["role"], "viewer")
+                self.assertFalse(auth_res.json()["can_deploy"])
+                deny_res = self.client.post("/canary/reset")
+                self.assertEqual(deny_res.status_code, 403)
+
+            # With octo-dev in allowlist, operator role is granted
+            with patch.dict(os.environ, {"DEPLOYMIND_ALLOWED_GITHUB_USERS": "octo-dev"}, clear=False):
+                auth_res = self.client.get("/auth/status")
+                self.assertEqual(auth_res.json()["role"], "operator")
+                self.assertTrue(auth_res.json()["can_deploy"])
+                ok_res = self.client.post("/canary/reset")
+                self.assertEqual(ok_res.status_code, 200)
+
+    def test_unauthenticated_caller_cannot_access_private_repo_via_server_token(self):
+        with patch.dict(os.environ, {"GITHUB_TOKEN": "gho_super_secret_token_value"}, clear=False):
+            with patch.object(gateway_main, "_get_github_client", return_value=self.gh_client):
+                res = self.client.get("/github/repos/octo-dev/microservice-demo/pulls")
+                self.assertEqual(res.status_code, 401)
+
 
 if __name__ == "__main__":
     unittest.main()

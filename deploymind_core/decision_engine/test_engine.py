@@ -78,6 +78,47 @@ class TestDecisionEngine(unittest.TestCase):
         self.assertIn('"decision": "SAFE"', json_output)
         self.assertIn('"reason"', json_output)
 
+    def test_not_executed_validations_never_pass_and_block(self):
+        res = self.engine.make_decision(
+            10.0,
+            "LOW",
+            {"health_checks": "NOT_EXECUTED", "api_tests": "SKIPPED"},
+        ).to_dict()
+        self.assertEqual(res["decision"], "BLOCKED")
+        self.assertIn("health_checks", res["summary"]["not_executed_validations"])
+        self.assertEqual(res["summary"]["passed_validations_count"], 0)
+
+    def test_list_validation_without_status_not_marked_pass(self):
+        res = self.engine.make_decision(
+            10.0,
+            "LOW",
+            [{"name": "health_checks"}],
+        ).to_dict()
+        self.assertEqual(res["decision"], "BLOCKED")
+        self.assertIn("health_checks", res["summary"]["not_executed_validations"])
+
+    def test_high_risk_score_cannot_be_downgraded_to_safe(self):
+        res = self.engine.make_decision(
+            85.0,
+            "LOW",
+            {"health_checks": "PASS", "api_tests": "PASS", "load_tests": "PASS"},
+        ).to_dict()
+        self.assertEqual(res["risk_level"], "HIGH")
+        self.assertEqual(res["decision"], "CANARY")
+
+    def test_static_only_distinction(self):
+        res = self.engine.make_decision(
+            15.0,
+            "LOW",
+            {"static_security_scan": "PASS"},
+            required_validations=["static_security_scan"],
+            allow_static_only=True,
+        ).to_dict()
+        self.assertEqual(res["decision"], "SAFE")
+        self.assertEqual(res["validation_mode"], "static_only")
+        self.assertFalse(res["summary"]["runtime_checks_executed"])
+        self.assertIn("NOT executed", res["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

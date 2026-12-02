@@ -10,6 +10,7 @@ Security guarantees:
 from __future__ import annotations
 
 import secrets
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
@@ -18,6 +19,8 @@ from typing import Any, Dict, Optional
 GITHUB_SESSION_COOKIE = "deploymind_gh_sid"
 DEFAULT_SESSION_TTL_SECONDS = 3600 * 4  # 4 hours
 DEFAULT_STATE_TTL_SECONDS = 600  # 10 minutes
+MAX_SESSIONS = 1000
+MAX_OAUTH_STATES = 1000
 
 
 @dataclass
@@ -28,6 +31,13 @@ class GitHubSession:
     user: Dict[str, Any]
     created_at: float
     expires_at: float
+
+    def __repr__(self) -> str:
+        login = (self.user or {}).get("login")
+        return (
+            f"GitHubSession(auth_method={self.auth_method!r}, "
+            f"user_login={login!r}, access_token='***', expires_at={self.expires_at})"
+        )
 
     def to_public_dict(self) -> Dict[str, Any]:
         """Serialize session metadata ONLY (never emits access_token)."""
@@ -45,25 +55,40 @@ class GitHubSession:
 
 
 class GitHubSessionStore:
-    """In-memory backend-only store for GitHub OAuth states and authenticated sessions."""
+    """Thread-safe, bounded in-memory backend-only store for GitHub OAuth states and sessions."""
 
-    def __init__(self, ttl_seconds: int = DEFAULT_SESSION_TTL_SECONDS):
+    def __init__(
+        self,
+        ttl_seconds: int = DEFAULT_SESSION_TTL_SECONDS,
+        max_sessions: int = MAX_SESSIONS,
+        max_states: int = MAX_OAUTH_STATES,
+    ):
         self.ttl_seconds = ttl_seconds
+        self.max_sessions = max_sessions
+        self.max_states = max_states
         self._sessions: Dict[str, GitHubSession] = {}
         self._oauth_states: Dict[str, float] = {}
+        self._lock = threading.Lock()
 
     def issue_oauth_state(self) -> str:
-        self._prune_expired()
+        now = time.time()
         state = secrets.token_urlsafe(24)
-        self._oauth_states[state] = time.time() + DEFAULT_STATE_TTL_SECONDS
+        with self._lock:
+            self._prune_expired_locked(now)
+            while len(self._oauth_states) >= self.max_states:
+                oldest = min(self._oauth_states.keys(), key=lambda k: self._oauth_states[k])
+                self._oauth_states.pop(oldest, None)
+            self._oauth_states[state] = now + DEFAULT_STATE_TTL_SECONDS
         return state
 
     def consume_oauth_state(self, state: Optional[str]) -> bool:
-        self._prune_expired()
-        if not state:
+        if not state or not isinstance(state, str):
             return False
-        exp = self._oauth_states.pop(state, None)
-        return exp is not None and exp >= time.time()
+        now = time.time()
+        with self._lock:
+            self._prune_expired_locked(now)
+            exp = self._oauth_states.pop(state, None)
+        return exp is not None and exp >= now
 
     def create_session(
         self,
@@ -71,7 +96,6 @@ class GitHubSessionStore:
         auth_method: str,
         user: Dict[str, Any],
     ) -> GitHubSession:
-        self._prune_expired()
         now = time.time()
         sid = secrets.token_urlsafe(32)
         sess = GitHubSession(
@@ -82,25 +106,33 @@ class GitHubSessionStore:
             created_at=now,
             expires_at=now + self.ttl_seconds,
         )
-        self._sessions[sid] = sess
+        with self._lock:
+            self._prune_expired_locked(now)
+            while len(self._sessions) >= self.max_sessions:
+                oldest = min(self._sessions.keys(), key=lambda k: self._sessions[k].created_at)
+                self._sessions.pop(oldest, None)
+            self._sessions[sid] = sess
         return sess
 
     def get_session(self, sid: Optional[str]) -> Optional[GitHubSession]:
-        self._prune_expired()
         if not sid:
             return None
-        sess = self._sessions.get(sid)
-        if not sess or sess.expires_at < time.time():
-            self._sessions.pop(sid, None)
-            return None
-        return sess
+        now = time.time()
+        with self._lock:
+            self._prune_expired_locked(now)
+            sess = self._sessions.get(sid)
+            if not sess or sess.expires_at < now:
+                self._sessions.pop(sid, None)
+                return None
+            return sess
 
     def revoke_session(self, sid: Optional[str]) -> None:
-        if sid:
+        if not sid:
+            return
+        with self._lock:
             self._sessions.pop(sid, None)
 
-    def _prune_expired(self) -> None:
-        now = time.time()
+    def _prune_expired_locked(self, now: float) -> None:
         for sid in [k for k, v in self._sessions.items() if v.expires_at < now]:
             self._sessions.pop(sid, None)
         for st in [k for k, exp in self._oauth_states.items() if exp < now]:

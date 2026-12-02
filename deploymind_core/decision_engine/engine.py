@@ -67,7 +67,14 @@ class DecisionEngine:
     @staticmethod
     def _is_passing_status(status: Any) -> bool:
         return status is True or (
-            isinstance(status, str) and status.upper() in ("PASSED", "PASS", "SUCCESS", "TRUE", "OK")
+            isinstance(status, str) and status.strip().upper() in ("PASSED", "PASS", "SUCCESS", "OK")
+        )
+
+    @staticmethod
+    def _is_not_executed_status(status: Any) -> bool:
+        return status is None or (
+            isinstance(status, str)
+            and status.strip().upper() in ("NOT_EXECUTED", "SKIPPED", "PENDING", "DRY_RUN", "UNEXECUTED")
         )
 
     def make_decision(
@@ -83,10 +90,19 @@ class DecisionEngine:
             risk_level = risk_assessment.get("risk_level", risk_level)
             risk_score = risk_assessment.get("risk_score", risk_score)
 
-        risk_level_upper = (risk_level or "LOW").upper()
+        # Enforce consistency between numeric risk_score and risk_level so high-score
+        # changes can never be downgraded to LOW/SAFE.
+        risk_level_upper = (risk_level or "LOW").strip().upper()
+        if risk_level_upper not in ("LOW", "MEDIUM", "HIGH"):
+            risk_level_upper = "HIGH"
+        if risk_score >= 70:
+            risk_level_upper = "HIGH"
+        elif risk_score >= 35 and risk_level_upper == "LOW":
+            risk_level_upper = "MEDIUM"
 
         passed_validations: List[str] = []
         failed_validations: List[str] = []
+        not_executed_validations: List[str] = []
         missing_validations: List[str] = []
 
         if validation_results:
@@ -94,32 +110,55 @@ class DecisionEngine:
                 for name, status in validation_results.items():
                     if self._is_passing_status(status):
                         passed_validations.append(name)
+                    elif self._is_not_executed_status(status):
+                        not_executed_validations.append(name)
                     else:
                         failed_validations.append(name)
             elif isinstance(validation_results, list):
                 for item in validation_results:
                     if isinstance(item, dict):
-                        name = item.get("name") or item.get("validation") or "unknown"
-                        status = item.get("status") if "status" in item else item.get("passed", True)
-                        if self._is_passing_status(status):
-                            passed_validations.append(str(name))
+                        name = str(item.get("name") or item.get("validation") or "unknown")
+                        if "status" in item:
+                            status = item["status"]
+                        elif "passed" in item:
+                            status = item["passed"]
                         else:
-                            failed_validations.append(str(name))
+                            status = "NOT_EXECUTED"
+                        if self._is_passing_status(status):
+                            passed_validations.append(name)
+                        elif self._is_not_executed_status(status):
+                            not_executed_validations.append(name)
+                        else:
+                            failed_validations.append(name)
                     elif isinstance(item, str):
-                        passed_validations.append(item)
+                        # A bare name without an explicit execution result cannot be assumed PASS.
+                        not_executed_validations.append(item)
 
-        executed_set = set(passed_validations) | set(failed_validations)
+        executed_passed_or_failed = set(passed_validations) | set(failed_validations)
 
         # Enforce mandatory validations:
         # 1) Explicit list from ValidationAgent (or static inspection suite)
-        # 2) In live runtime mode, require health_checks baseline and load_tests for HIGH risk
-        baseline_required: List[str] = list(required_validations) if required_validations else ["health_checks"]
+        # 2) In live runtime mode, require baseline checks per risk level and load_tests for HIGH risk
+        if required_validations:
+            baseline_required: List[str] = list(required_validations)
+        elif allow_static_only:
+            baseline_required = ["static_security_scan"]
+        elif risk_level_upper == "HIGH":
+            baseline_required = ["health_checks", "api_tests", "load_tests"]
+        elif risk_level_upper == "MEDIUM":
+            baseline_required = ["health_checks", "api_tests"]
+        else:
+            baseline_required = ["health_checks"]
+
         if not allow_static_only and risk_level_upper == "HIGH" and "load_tests" not in baseline_required:
             baseline_required.append("load_tests")
 
+        not_exec_set = set(not_executed_validations)
         for req_name in baseline_required:
-            if req_name not in executed_set:
+            if req_name not in executed_passed_or_failed and req_name not in not_exec_set:
                 missing_validations.append(req_name)
+
+        validation_mode = "static_only" if allow_static_only else "runtime"
 
         if failed_validations:
             decision = self.DECISION_BLOCKED
@@ -128,22 +167,29 @@ class DecisionEngine:
                 f"Deployment BLOCKED: {len(failed_validations)} required validation(s) failed ({failed_str})."
             )
             rollout_policy = dict(self.ROLLOUT_POLICIES["BLOCKED"])
-        elif not passed_validations or missing_validations:
+        elif not_executed_validations or missing_validations or not passed_validations:
             decision = self.DECISION_BLOCKED
-            if missing_validations:
-                missing_str = ", ".join(missing_validations)
+            unexecuted = list(dict.fromkeys(not_executed_validations + missing_validations))
+            if unexecuted:
+                unexec_str = ", ".join(unexecuted)
                 reason = (
-                    f"Deployment BLOCKED: mandatory validation(s) were not executed ({missing_str})."
+                    f"Deployment BLOCKED: mandatory validation(s) were not executed ({unexec_str})."
                 )
             else:
                 reason = "Deployment BLOCKED: no validation results were executed or provided."
             rollout_policy = dict(self.ROLLOUT_POLICIES["BLOCKED"])
         elif risk_level_upper == "LOW":
             decision = self.DECISION_SAFE
-            reason = (
-                f"Deployment marked SAFE: LOW risk level (score: {risk_score}) "
-                f"and all {len(passed_validations)} required validation(s) passed successfully."
-            )
+            if allow_static_only:
+                reason = (
+                    f"Static inspection passed (LOW risk score: {risk_score}): all {len(passed_validations)} "
+                    f"static check(s) passed. Note: runtime health, API, and load tests were NOT executed (static-only mode)."
+                )
+            else:
+                reason = (
+                    f"Deployment marked SAFE: LOW risk level (score: {risk_score}) "
+                    f"and all {len(passed_validations)} required runtime validation(s) passed successfully."
+                )
             rollout_policy = dict(self.ROLLOUT_POLICIES["LOW"])
         else:
             decision = self.DECISION_CANARY
@@ -156,27 +202,37 @@ class DecisionEngine:
                     reason = (
                         f"Deployment routed to STRICT CANARY ({init_w}% initial traffic): HIGH risk level "
                         f"(score: {risk_score}) passed all {len(passed_validations)} static inspection check(s). "
-                        f"Note: runtime load_tests were not executed statically and should run in staging prior to full promotion."
+                        f"Note: runtime load_tests and health checks were NOT executed statically and must run in staging prior to promotion."
                     )
                 else:
                     reason = (
                         f"Deployment routed to STRICT CANARY ({init_w}% initial traffic): HIGH risk level "
-                        f"(score: {risk_score}) passed all {len(passed_validations)} required validation(s) including load_tests. "
+                        f"(score: {risk_score}) passed all {len(passed_validations)} required runtime validation(s) including load_tests. "
                         f"Gradual progression with strict monitoring and automatic rollback is enforced."
                     )
             else:
-                reason = (
-                    f"Deployment routed to CANARY ({init_w}% initial traffic): MEDIUM risk level (score: {risk_score}) "
-                    f"with all {len(passed_validations)} required validation(s) passed."
-                )
+                if allow_static_only:
+                    reason = (
+                        f"Deployment routed to CANARY ({init_w}% initial traffic): MEDIUM risk level (score: {risk_score}) "
+                        f"passed all {len(passed_validations)} static inspection check(s); runtime validations were NOT executed."
+                    )
+                else:
+                    reason = (
+                        f"Deployment routed to CANARY ({init_w}% initial traffic): MEDIUM risk level (score: {risk_score}) "
+                        f"with all {len(passed_validations)} required runtime validation(s) passed."
+                    )
 
         summary = {
             "passed_validations_count": len(passed_validations),
             "failed_validations_count": len(failed_validations),
+            "not_executed_validations_count": len(not_executed_validations),
             "missing_validations_count": len(missing_validations),
             "passed_validations": passed_validations,
             "failed_validations": failed_validations,
+            "not_executed_validations": not_executed_validations,
             "missing_validations": missing_validations,
+            "validation_mode": validation_mode,
+            "runtime_checks_executed": not allow_static_only,
         }
 
         return DecisionResult(
@@ -185,6 +241,7 @@ class DecisionEngine:
             risk_level=risk_level_upper,
             risk_score=risk_score,
             rollout_policy=rollout_policy,
+            validation_mode=validation_mode,
             summary=summary,
         )
 

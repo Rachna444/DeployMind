@@ -87,6 +87,12 @@ export default function App() {
     canaryLoading,
     canaryError,
     faultInjected,
+    operatorAuth,
+    authBusy,
+    authError,
+    refreshAuth,
+    loginOperator,
+    logoutOperator,
     deployCanary,
     promoteCanary,
     rollbackCanary,
@@ -139,8 +145,15 @@ export default function App() {
               pulls: github.pulls,
               busy: github.busy,
               ghError: github.ghError,
-              onConnectToken: github.connectWithToken,
-              onDisconnect: github.disconnect,
+              onConnectToken: async (tok) => {
+                const ok = await github.connectWithToken(tok)
+                if (ok) void refreshAuth()
+                return ok
+              },
+              onDisconnect: async () => {
+                await github.disconnect()
+                void refreshAuth()
+              },
               onLoadRepos: github.loadRepos,
               onLoadRepoRefs: github.loadRepoRefs,
               onAnalyzeGitHub: analyzeGitHub,
@@ -167,6 +180,11 @@ export default function App() {
               canaryLoading={canaryLoading}
               canaryError={canaryError}
               faultInjected={faultInjected}
+              operatorAuth={operatorAuth}
+              authBusy={authBusy}
+              authError={authError}
+              onLoginOperator={loginOperator}
+              onLogoutOperator={logoutOperator}
               onDeployCanary={(autoProg) => deployCanary(analysis, autoProg)}
               onPromoteCanary={promoteCanary}
               onRollbackCanary={() => rollbackCanary()}

@@ -1,19 +1,22 @@
+import asyncio
 import json
 import os
+import random
+import secrets
 import sqlite3
 import threading
 import time
 import uuid
 from typing import Dict, List, Optional
 
-from fastapi import Body, FastAPI, HTTPException, Response
+from fastapi import Body, FastAPI, Header, HTTPException, Path as ApiPath, Response
 from fastapi.middleware.cors import CORSMiddleware
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from starlette.requests import Request
 
 try:
-    from prometheus_client import Counter, Histogram, make_asgi_app
+    from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
     HAS_PROMETHEUS = True
 except ImportError:
     HAS_PROMETHEUS = False
@@ -138,8 +141,11 @@ def _get_task(task_id: str) -> Optional[dict]:
 async def version_and_fault_middleware(request: Request, call_next):
     if ENABLE_CANARY_TEST_CONTROLS and not request.url.path.startswith("/canary/fault") and request.url.path != "/metrics":
         if _fault_state["latency_ms"] > 0:
-            time.sleep(_fault_state["latency_ms"] / 1000.0)
-        if _fault_state["unhealthy"] and request.url.path != "/health":
+            await asyncio.sleep(_fault_state["latency_ms"] / 1000.0)
+        inject_err = _fault_state["unhealthy"] or (
+            _fault_state["error_rate"] > 0 and random.random() < _fault_state["error_rate"]
+        )
+        if inject_err and request.url.path != "/health":
             return Response(
                 content=json.dumps({"detail": "Injected canary service fault (HTTP 503)"}),
                 status_code=503,
@@ -186,20 +192,39 @@ if HAS_PROMETHEUS:
 
         return response
 
-    app.mount("/metrics", make_asgi_app())
+    @app.get("/metrics", include_in_schema=False)
+    def prometheus_metrics():
+        return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 WORKER_SERVICE_URL = os.getenv("WORKER_SERVICE_URL", "http://worker_service:8002").rstrip("/")
 
 
 class TaskCreate(BaseModel):
-    title: Optional[str] = "Untitled Task"
+    title: Optional[str] = Field(default="Untitled Task", max_length=200)
     payload: Optional[dict] = Field(default_factory=dict)
+
+    @field_validator("title")
+    @classmethod
+    def _validate_title(cls, v: Optional[str]) -> str:
+        if v is None:
+            return "Untitled Task"
+        cleaned = v.strip()
+        return cleaned or "Untitled Task"
+
+    @field_validator("payload")
+    @classmethod
+    def _validate_payload(cls, v: Optional[dict]) -> dict:
+        if v is None:
+            return {}
+        if len(json.dumps(v)) > 65536:
+            raise ValueError("Task payload exceeds 64 KB size limit.")
+        return v
 
 
 class FaultConfig(BaseModel):
     unhealthy: bool = False
-    error_rate: float = 0.0
-    latency_ms: int = 0
+    error_rate: float = Field(default=0.0, ge=0.0, le=1.0)
+    latency_ms: int = Field(default=0, ge=0, le=30000)
 
 
 @app.get("/")
@@ -222,12 +247,15 @@ def health_check():
 
 
 @app.post("/canary/fault")
-def configure_fault(cfg: FaultConfig):
+def configure_fault(cfg: FaultConfig, x_internal_token: Optional[str] = Header(default=None)):
     if not ENABLE_CANARY_TEST_CONTROLS:
         raise HTTPException(status_code=403, detail="Canary fault controls are disabled on this instance.")
+    expected_tok = os.getenv("INTERNAL_CONTROL_TOKEN", "").strip()
+    if expected_tok and (not x_internal_token or not secrets.compare_digest(x_internal_token, expected_tok)):
+        raise HTTPException(status_code=401, detail="Unauthorized internal control request.")
     _fault_state["unhealthy"] = cfg.unhealthy
     _fault_state["error_rate"] = max(0.0, min(1.0, cfg.error_rate))
-    _fault_state["latency_ms"] = max(0, cfg.latency_ms)
+    _fault_state["latency_ms"] = max(0, min(30000, cfg.latency_ms))
     return {"service": "task_service", "version": SERVICE_VERSION, "fault_state": _fault_state}
 
 
@@ -259,7 +287,7 @@ def list_tasks():
 
 
 @app.post("/tasks/{task_id}/process")
-async def process_task(task_id: str):
+async def process_task(task_id: str = ApiPath(..., pattern=r"^[A-Za-z0-9_-]{1,64}$")):
     task = _get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")

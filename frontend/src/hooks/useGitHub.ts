@@ -14,7 +14,11 @@ export function useGitHub() {
   const [branches, setBranches] = useState<GitHubBranchItem[]>([])
   const [pulls, setPulls] = useState<GitHubPullItem[]>([])
   const [busy, setBusy] = useState<boolean>(false)
-  const [ghError, setGhError] = useState<string | null>(null)
+  const [ghError, setGhError] = useState<string | null>(() => {
+    const params = new URLSearchParams(window.location.search)
+    const oauthErr = params.get('github_error')
+    return oauthErr ? `GitHub OAuth error: ${oauthErr}` : null
+  })
 
   const refreshStatus = useCallback(async () => {
     try {
@@ -28,6 +32,17 @@ export function useGitHub() {
 
   useEffect(() => {
     let cancelled = false
+    const params = new URLSearchParams(window.location.search)
+    const oauthErr = params.get('github_error')
+    const oauthOk = params.get('github_connected')
+    if (oauthErr || oauthOk) {
+      params.delete('github_error')
+      params.delete('github_connected')
+      const qs = params.toString()
+      const cleanUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`
+      window.history.replaceState({}, '', cleanUrl)
+    }
+
     gatewayApi
       .githubStatus()
       .then((res) => {

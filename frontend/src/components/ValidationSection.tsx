@@ -72,8 +72,10 @@ function formatDetail(name: string, detail: unknown): string {
   if (!detail || typeof detail !== 'object') return name
   const d = detail as Record<string, unknown>
 
-  if (d.mode === 'dry_run') {
-    return 'Dry-run mode (live execution toggle disabled)'
+  if (d.status === 'NOT_EXECUTED' || d.mode === 'dry_run') {
+    return typeof d.reason === 'string'
+      ? d.reason
+      : 'Not executed (live validation execution was disabled in dry-run mode)'
   }
 
   if (Array.isArray(d.results)) {
@@ -139,16 +141,21 @@ export default function ValidationSection({ analysis, loading, error }: Validati
         const rawStatus = String(analysis.validation_results[valName] ?? 'PENDING').toUpperCase()
         const isPass = rawStatus === 'PASS' || rawStatus === 'PASSED'
         const isFail = rawStatus === 'FAIL' || rawStatus === 'FAILED'
+        const isNotExecuted = rawStatus === 'NOT_EXECUTED' || rawStatus === 'SKIPPED'
+        const detailObj = analysis.validation_details?.[valName] as Record<string, unknown> | undefined
+        const checkType = detailObj?.check_type === 'static' ? 'STATIC' : detailObj?.check_type === 'runtime' ? 'RUNTIME' : null
         const statusCfg = isPass
           ? { label: 'PASS', color: 'var(--green)', bg: 'var(--green-lt)', Icon: CheckCircle2 }
           : isFail
           ? { label: 'FAIL', color: 'var(--red)', bg: 'var(--red-lt)', Icon: XCircle }
+          : isNotExecuted
+          ? { label: 'NOT EXECUTED', color: 'var(--amber)', bg: 'var(--amber-lt)', Icon: Clock }
           : { label: rawStatus, color: 'var(--amber)', bg: 'var(--amber-lt)', Icon: Clock }
 
         const reasoning = analysis.validation_reasoning.find((r) => r.startsWith(valName))
-        const detailStr = formatDetail(valName, analysis.validation_details?.[valName])
+        const detailStr = formatDetail(valName, detailObj)
 
-        return { key: valName, meta, statusCfg, reasoning, detailStr, isPass, isFail }
+        return { key: valName, meta, statusCfg, reasoning, detailStr, isPass, isFail, checkType }
       })
     : []
 
@@ -297,7 +304,14 @@ export default function ValidationSection({ analysis, loading, error }: Validati
                       <div style={{ width: 44, height: 44, borderRadius: 14, background: bg, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
                         <Icon size={20} style={{ color }} />
                       </div>
-                      <div style={{ fontSize: 15, fontWeight: 700, color: 'var(--ink)' }}>{label}</div>
+                      <div>
+                        <div style={{ fontSize: 15, fontWeight: 700, color: 'var(--ink)' }}>{label}</div>
+                        {item.checkType && (
+                          <div style={{ fontSize: 10, fontWeight: 700, color: 'var(--ink-4)', letterSpacing: '0.06em', marginTop: 2 }}>
+                            {item.checkType} CHECK
+                          </div>
+                        )}
+                      </div>
                     </div>
 
                     <div style={{
