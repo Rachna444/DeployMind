@@ -143,6 +143,38 @@ if HAS_PROMETHEUS:
     @app.get("/metrics", include_in_schema=False)
     def prometheus_metrics():
         return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
+else:
+    _FALLBACK_REQ_COUNTS: Dict[tuple, int] = {}
+    _FALLBACK_LOCK = threading.Lock()
+
+    @app.middleware("http")
+    async def fallback_metrics_middleware(request: Request, call_next):
+        if request.url.path.rstrip("/") == "/metrics":
+            return await call_next(request)
+        response = await call_next(request)
+        endpoint = request.scope.get("route")
+        endpoint_path = endpoint.path if endpoint else request.url.path
+        key = (request.method, endpoint_path, str(response.status_code))
+        with _FALLBACK_LOCK:
+            _FALLBACK_REQ_COUNTS[key] = _FALLBACK_REQ_COUNTS.get(key, 0) + 1
+        return response
+
+    @app.get("/metrics", include_in_schema=False)
+    def fallback_prometheus_metrics():
+        lines = [
+            "# HELP http_requests_total Total HTTP requests",
+            "# TYPE http_requests_total counter",
+        ]
+        with _FALLBACK_LOCK:
+            items = list(_FALLBACK_REQ_COUNTS.items())
+        for (method, endpoint, status), count in items:
+            lines.append(
+                f'http_requests_total{{method="{method}",endpoint="{endpoint}",status="{status}"}} {count}'
+            )
+        return Response(
+            content="\n".join(lines) + "\n",
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
 
 TASK_SERVICE_URL = os.getenv("TASK_SERVICE_URL", "http://task_service:8001").rstrip("/")
 CANARY_TASK_SERVICE_URL = os.getenv("CANARY_TASK_SERVICE_URL", "").strip().rstrip("/") or None
