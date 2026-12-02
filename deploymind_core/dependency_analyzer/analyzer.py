@@ -66,7 +66,12 @@ class DependencyAnalyzer:
                 # Detect service block (2-indentation under services:)
                 service_match = re.match(r'^\s{2}([a-zA-Z0-9_\-]+):\s*$', line)
                 if service_match:
-                    current_service = service_match.group(1)
+                    candidate = service_match.group(1)
+                    if candidate.endswith("_canary"):
+                        current_service = None
+                        in_depends_on = False
+                        continue
+                    current_service = candidate
                     services.add(current_service)
                     in_depends_on = False
                     continue

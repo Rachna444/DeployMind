@@ -1,45 +1,67 @@
-from typing import Any, Dict
-from fastapi import FastAPI, Body
+import os
 import time
-from prometheus_client import Counter, Histogram, make_asgi_app
+from typing import Any, Dict
+
+from fastapi import Body, FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 
+try:
+    from prometheus_client import Counter, Histogram, make_asgi_app
+    HAS_PROMETHEUS = True
+except ImportError:
+    HAS_PROMETHEUS = False
+
 app = FastAPI(title="Worker Service", description="FastAPI Worker Service")
-REQUEST_COUNT = Counter(
-    "http_requests_total",
-    "Total HTTP requests",
-    ["method", "endpoint", "status"]
+
+raw_origins = os.getenv(
+    "CORS_ORIGINS",
+    "http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173",
+)
+cors_origins = [o.strip() for o in raw_origins.split(",") if o.strip()]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=cors_origins,
+    allow_credentials="*" not in cors_origins,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
-REQUEST_LATENCY = Histogram(
-    "http_request_duration_seconds",
-    "HTTP request duration in seconds",
-    ["method", "endpoint"]
-)
+if HAS_PROMETHEUS:
+    REQUEST_COUNT = Counter(
+        "http_requests_total",
+        "Total HTTP requests",
+        ["method", "endpoint", "status"],
+    )
 
-@app.middleware("http")
-async def metrics_middleware(request: Request, call_next):
-    if request.url.path.rstrip("/") == "/metrics":
-        return await call_next(request)
+    REQUEST_LATENCY = Histogram(
+        "http_request_duration_seconds",
+        "HTTP request duration in seconds",
+        ["method", "endpoint"],
+    )
 
-    start_time = time.perf_counter()
-    response = await call_next(request)
+    @app.middleware("http")
+    async def metrics_middleware(request: Request, call_next):
+        if request.url.path.rstrip("/") == "/metrics":
+            return await call_next(request)
 
-    endpoint = request.scope.get("route")
-    endpoint = endpoint.path if endpoint else request.url.path
+        start_time = time.perf_counter()
+        response = await call_next(request)
 
-    REQUEST_COUNT.labels(
-        request.method, endpoint, str(response.status_code)
-    ).inc()
+        endpoint = request.scope.get("route")
+        endpoint = endpoint.path if endpoint else request.url.path
 
-    REQUEST_LATENCY.labels(
-        request.method, endpoint
-    ).observe(time.perf_counter() - start_time)
+        REQUEST_COUNT.labels(
+            request.method, endpoint, str(response.status_code)
+        ).inc()
 
-    return response
+        REQUEST_LATENCY.labels(
+            request.method, endpoint
+        ).observe(time.perf_counter() - start_time)
 
-app.mount("/metrics", make_asgi_app())
+        return response
 
+    app.mount("/metrics", make_asgi_app())
 
 
 @app.get("/")

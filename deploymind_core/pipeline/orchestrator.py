@@ -23,8 +23,10 @@ except ImportError:
 # Validation modules imports
 try:
     from validation.health_checks import run_health_checks
+    from validation.health_checks.checker import HealthChecker
 except ImportError:
     run_health_checks = None
+    HealthChecker = None
 
 try:
     from validation.api_tests import run_api_tests
@@ -52,7 +54,8 @@ class DeployMindPipeline:
         self,
         diff_text: Optional[str] = None,
         execute_validations: bool = True,
-        gateway_url: str = "http://localhost:8000"
+        gateway_url: str = "http://localhost:8000",
+        service_urls: Optional[Dict[str, str]] = None,
     ) -> PipelineReport:
         # Step 1: Change Analysis
         change_analyzer = ChangeAnalyzer()
@@ -64,7 +67,7 @@ class DeployMindPipeline:
         changed_files = change_res.get("changed_files", [])
         summary = change_res.get("summary", {})
         affected_services = summary.get("affected_services", [])
-        
+
         primary_service = affected_services[0] if affected_services else "root"
 
         # Step 2: Dependency Analysis
@@ -73,7 +76,10 @@ class DeployMindPipeline:
 
         # Step 3: Blast Radius Analysis
         blast_analyzer = BlastRadiusAnalyzer()
-        blast_res = blast_analyzer.analyze(primary_service, dep_graph).to_dict()
+        blast_target: Union[str, List[str]] = (
+            affected_services if len(affected_services) > 1 else primary_service
+        )
+        blast_res = blast_analyzer.analyze(blast_target, dep_graph).to_dict()
 
         # Step 4: Risk Assessment
         risk_engine = RiskEngine()
@@ -83,44 +89,60 @@ class DeployMindPipeline:
         agent = ValidationAgent()
         agent_res = agent.select_validations(risk_assessment=risk_res, blast_radius=blast_res).to_dict()
         recommended = agent_res.get("recommended_validations", [])
+        validation_reasoning = agent_res.get("reasoning", [])
+
+        resolved_service_urls = service_urls
+        if resolved_service_urls is None and HealthChecker is not None:
+            resolved_service_urls = HealthChecker.resolve_service_urls()
 
         # Step 6: Validation Execution
-        validation_results = {}
+        validation_results: Dict[str, Any] = {}
+        validation_details: Dict[str, Any] = {}
         if execute_validations:
             for val in recommended:
                 if val == "health_checks":
                     if run_health_checks:
-                        res = run_health_checks()
+                        res = run_health_checks(service_urls=resolved_service_urls)
                         validation_results["health_checks"] = res.get("status", "FAIL")
+                        validation_details["health_checks"] = res
                     else:
-                        validation_results["health_checks"] = "PASS"
+                        validation_results["health_checks"] = "FAIL"
+                        validation_details["health_checks"] = {"status": "FAIL", "error": "health_checks module unavailable"}
                 elif val == "api_tests":
                     if run_api_tests:
                         res = run_api_tests(gateway_url=gateway_url)
                         validation_results["api_tests"] = res.get("status", "FAIL")
+                        validation_details["api_tests"] = res
                     else:
-                        validation_results["api_tests"] = "PASS"
+                        validation_results["api_tests"] = "FAIL"
+                        validation_details["api_tests"] = {"status": "FAIL", "error": "api_tests module unavailable"}
                 elif val == "dependency_validation":
                     if run_health_checks:
-                        res = run_health_checks()
+                        res = run_health_checks(service_urls=resolved_service_urls)
                         validation_results["dependency_validation"] = res.get("status", "FAIL")
+                        validation_details["dependency_validation"] = res
                     else:
-                        validation_results["dependency_validation"] = "PASS"
+                        validation_results["dependency_validation"] = "FAIL"
+                        validation_details["dependency_validation"] = {"status": "FAIL", "error": "health_checks module unavailable"}
                 elif val == "load_tests":
                     if run_load_test:
                         res = run_load_test(gateway_url=gateway_url, total_requests=5, concurrency=2)
                         validation_results["load_tests"] = res.get("status", "FAIL")
+                        validation_details["load_tests"] = res
                     else:
-                        validation_results["load_tests"] = "PASS"
+                        validation_results["load_tests"] = "FAIL"
+                        validation_details["load_tests"] = {"status": "FAIL", "error": "load_tests module unavailable"}
         else:
             for val in recommended:
                 validation_results[val] = "PASS"
+                validation_details[val] = {"status": "PASS", "mode": "dry_run"}
 
         # Step 7: Decision Engine
         decision_engine = DecisionEngine()
         decision_res = decision_engine.make_decision(
             risk_assessment=risk_res,
-            validation_results=validation_results
+            validation_results=validation_results,
+            required_validations=recommended,
         ).to_dict()
 
         pipeline_summary = {
@@ -128,6 +150,7 @@ class DeployMindPipeline:
             "primary_changed_service": primary_service,
             "total_affected_services": len(affected_services),
             "executed_validations_count": len(validation_results),
+            "validations_executed_live": execute_validations,
         }
 
         return PipelineReport(
@@ -136,11 +159,16 @@ class DeployMindPipeline:
             blast_radius=blast_res,
             risk_score=risk_res.get("risk_score", 0),
             risk_level=risk_res.get("risk_level", "LOW"),
+            risk_factors=risk_res.get("factors", []),
             recommended_validations=recommended,
+            validation_reasoning=validation_reasoning,
             validation_results=validation_results,
+            validation_details=validation_details,
             final_decision=decision_res.get("decision", "BLOCKED"),
             reason=decision_res.get("reason", ""),
-            summary=pipeline_summary
+            rollout_policy=decision_res.get("rollout_policy", {}),
+            dependency_graph=dep_graph,
+            summary=pipeline_summary,
         )
 
 
@@ -148,13 +176,15 @@ def run_pipeline(
     diff_text: Optional[str] = None,
     root_dir: str = ".",
     execute_validations: bool = True,
-    gateway_url: str = "http://localhost:8000"
+    gateway_url: str = "http://localhost:8000",
+    service_urls: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     pipeline = DeployMindPipeline(root_dir=root_dir)
     return pipeline.run_pipeline(
         diff_text=diff_text,
         execute_validations=execute_validations,
-        gateway_url=gateway_url
+        gateway_url=gateway_url,
+        service_urls=service_urls,
     ).to_dict()
 
 
@@ -163,14 +193,16 @@ def run_pipeline_to_json(
     root_dir: str = ".",
     execute_validations: bool = True,
     gateway_url: str = "http://localhost:8000",
-    indent: int = 2
+    indent: int = 2,
+    service_urls: Optional[Dict[str, str]] = None,
 ) -> str:
     pipeline = DeployMindPipeline(root_dir=root_dir)
     return json.dumps(
         pipeline.run_pipeline(
             diff_text=diff_text,
             execute_validations=execute_validations,
-            gateway_url=gateway_url
+            gateway_url=gateway_url,
+            service_urls=service_urls,
         ).to_dict(),
         indent=indent
     )

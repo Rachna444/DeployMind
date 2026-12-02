@@ -1,11 +1,18 @@
-version: '3.8'
-
 services:
   gateway:
     build:
-      context: ./app/gateway
+      context: .
+      dockerfile: app/gateway/Dockerfile
     ports:
-      - "8000:8000"
+      - "${GATEWAY_PORT:-8000}:8000"
+    environment:
+      - TASK_SERVICE_URL=http://task_service:8001
+      - CANARY_TASK_SERVICE_URL=http://task_service_canary:8001
+      - WORKER_SERVICE_URL=http://worker_service:8002
+      - GATEWAY_URL=http://127.0.0.1:8000
+      - DEPLOYMIND_ROOT=/app
+      - CANARY_HISTORY_PATH=/tmp/deploymind_canary_history.json
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173}
     networks:
       - deploymind-network
     depends_on:
@@ -15,24 +22,51 @@ services:
     build:
       context: ./app/task_service
     ports:
-      - "8001:8001"
+      - "${TASK_SERVICE_PORT:-8001}:8001"
+    environment:
+      - SERVICE_VERSION=v1.0.0-stable
+      - DEPLOYMENT_TRACK=stable
+      - TASKS_DB_PATH=/data/tasks.db
+      - WORKER_SERVICE_URL=http://worker_service:8002
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173}
+    volumes:
+      - tasks_data:/data
     networks:
       - deploymind-network
     depends_on:
       - worker_service
 
+  task_service_canary:
+    build:
+      context: ./app/task_service
+    ports:
+      - "${TASK_CANARY_PORT:-8003}:8001"
+    environment:
+      - SERVICE_VERSION=v1.1.0-canary
+      - DEPLOYMENT_TRACK=canary
+      - ENABLE_CANARY_TEST_CONTROLS=true
+      - TASKS_DB_PATH=/data/tasks.db
+      - WORKER_SERVICE_URL=http://worker_service:8002
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173}
+    volumes:
+      - tasks_data:/data
+    networks:
+      - deploymind-network
+
   worker_service:
     build:
       context: ./app/worker_service
     ports:
-      - "8002:8002"
+      - "${WORKER_SERVICE_PORT:-8002}:8002"
+    environment:
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173}
     networks:
       - deploymind-network
 
   prometheus:
     image: prom/prometheus:latest
     ports:
-      - "9090:9090"
+      - "${PROMETHEUS_PORT:-9090}:9090"
     volumes:
       - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus_data:/prometheus
@@ -45,7 +79,7 @@ services:
   grafana:
     image: grafana/grafana:latest
     ports:
-      - "3000:3000"
+      - "${GRAFANA_PORT:-3000}:3000"
     volumes:
       - ./monitoring/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
       - ./monitoring/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
@@ -63,3 +97,4 @@ networks:
 volumes:
   prometheus_data:
   grafana_data:
+  tasks_data:
