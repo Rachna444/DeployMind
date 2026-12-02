@@ -1,4 +1,5 @@
 import json
+import os
 import time
 import sys
 import urllib.request
@@ -36,6 +37,18 @@ class HealthChecker:
         self.service_urls = service_urls or self.DEFAULT_SERVICES
         self.timeout = timeout
 
+    @classmethod
+    def resolve_service_urls(cls) -> Dict[str, str]:
+        """Resolve health endpoints from environment variables, falling back to local defaults."""
+        gw = os.getenv("GATEWAY_URL", "http://localhost:8000").rstrip("/")
+        ts = os.getenv("TASK_SERVICE_URL", "http://localhost:8001").rstrip("/")
+        ws = os.getenv("WORKER_SERVICE_URL", "http://localhost:8002").rstrip("/")
+        return {
+            "gateway": f"{gw}/health",
+            "task_service": f"{ts}/health",
+            "worker_service": f"{ws}/health",
+        }
+
     def check_service(self, service_name: str, url: str) -> ServiceHealthResult:
         start_time = time.time()
         
@@ -45,6 +58,18 @@ class HealthChecker:
                     resp = client.get(url)
                     elapsed_ms = (time.time() - start_time) * 1000.0
                     if resp.status_code == 200:
+                        try:
+                            payload = resp.json()
+                            if isinstance(payload, dict) and "status" in payload and payload["status"] != "healthy":
+                                return ServiceHealthResult(
+                                    service_name=service_name,
+                                    status="FAIL",
+                                    endpoint=url,
+                                    response_time_ms=elapsed_ms,
+                                    error_message=f"Unexpected health status: {payload.get('status')}",
+                                )
+                        except Exception:
+                            pass
                         return ServiceHealthResult(
                             service_name=service_name,
                             status="PASS",

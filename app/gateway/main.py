@@ -1,53 +1,214 @@
-from typing import Optional
-from fastapi import FastAPI, HTTPException, Response
-from pydantic import BaseModel
-import httpx
+import json
+import os
+import sys
+import tempfile
 import time
-from prometheus_client import Counter, Histogram, make_asgi_app
+from pathlib import Path
+from typing import List, Optional
+
+from fastapi import Cookie, FastAPI, File, Form, HTTPException, Query, Response, UploadFile
+from fastapi.concurrency import run_in_threadpool
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import RedirectResponse
+import httpx
+from pydantic import BaseModel, Field
 from starlette.requests import Request
 
-app = FastAPI(title="API Gateway", description="FastAPI API Gateway")
+try:
+    from prometheus_client import Counter, Gauge, Histogram, make_asgi_app
+    HAS_PROMETHEUS = True
+except ImportError:
+    HAS_PROMETHEUS = False
 
-REQUEST_COUNT = Counter(
-    "http_requests_total",
-    "Total HTTP requests",
-    ["method", "endpoint", "status"]
+
+def _resolve_root_dir() -> Path:
+    env_root = os.getenv("DEPLOYMIND_ROOT")
+    if env_root:
+        return Path(env_root).resolve()
+    here = Path(__file__).resolve().parent
+    if (here / "deploymind_core").is_dir():
+        return here
+    repo_root = here.parents[1]
+    if (repo_root / "deploymind_core").is_dir():
+        return repo_root
+    return here
+
+
+ROOT_DIR = _resolve_root_dir()
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from deploymind_core.canary import CanaryController, CanaryRolloutConfig, CanaryState
+from deploymind_core.change_analyzer import ChangeAnalyzer
+from deploymind_core.dependency_analyzer import DependencyAnalyzer
+from deploymind_core.github_client import (
+    GITHUB_SESSION_COOKIE,
+    GitHubClient,
+    GitHubIntegrationError,
+    GitHubSessionStore,
+)
+from deploymind_core.pipeline.orchestrator import DeployMindPipeline
+from deploymind_core.project_analyzer import (
+    ArchiveValidationError,
+    MAX_COMPRESSED_BYTES,
+    ProjectStaticAnalyzer,
+    analyze_external_project,
+    read_project_file_list,
+    safe_extract_archive,
+)
+from validation.health_checks.checker import HealthChecker
+
+app = FastAPI(
+    title="API Gateway",
+    description="FastAPI API Gateway, DeployMind Analysis Engine & Canary Traffic Controller",
 )
 
-REQUEST_LATENCY = Histogram(
-    "http_request_duration_seconds",
-    "HTTP request duration in seconds",
-    ["method", "endpoint"]
+raw_origins = os.getenv(
+    "CORS_ORIGINS",
+    "http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173",
+)
+cors_origins = [o.strip() for o in raw_origins.split(",") if o.strip()]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=cors_origins,
+    allow_credentials="*" not in cors_origins,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
-TASK_SERVICE_URL = "http://task_service:8001"
-@app.middleware("http")
-async def metrics_middleware(request: Request, call_next):
-    if request.url.path.rstrip("/") == "/metrics":
-        return await call_next(request)
+if HAS_PROMETHEUS:
+    REQUEST_COUNT = Counter(
+        "http_requests_total",
+        "Total HTTP requests",
+        ["method", "endpoint", "status"],
+    )
 
-    start_time = time.perf_counter()
-    response = await call_next(request)
+    REQUEST_LATENCY = Histogram(
+        "http_request_duration_seconds",
+        "HTTP request duration in seconds",
+        ["method", "endpoint"],
+    )
 
-    endpoint = request.scope.get("route")
-    endpoint = endpoint.path if endpoint else request.url.path
+    CANARY_ROUTED_REQUESTS = Counter(
+        "deploymind_canary_routed_requests_total",
+        "Requests routed between stable and canary upstreams",
+        ["track", "status"],
+    )
 
-    REQUEST_COUNT.labels(
-        request.method, endpoint, str(response.status_code)
-    ).inc()
+    CANARY_WEIGHT_GAUGE = Gauge(
+        "deploymind_canary_weight_percent",
+        "Current traffic weight percentage routed to canary version",
+    )
 
-    REQUEST_LATENCY.labels(
-        request.method, endpoint
-    ).observe(time.perf_counter() - start_time)
+    CANARY_ROLLBACKS_TOTAL = Counter(
+        "deploymind_canary_rollbacks_total",
+        "Total automatic or manual canary rollbacks triggered",
+    )
 
-    return response
+    @app.middleware("http")
+    async def metrics_middleware(request: Request, call_next):
+        if request.url.path.rstrip("/") == "/metrics":
+            return await call_next(request)
 
-app.mount("/metrics", make_asgi_app())
+        start_time = time.perf_counter()
+        response = await call_next(request)
+
+        endpoint = request.scope.get("route")
+        endpoint = endpoint.path if endpoint else request.url.path
+
+        REQUEST_COUNT.labels(
+            request.method, endpoint, str(response.status_code)
+        ).inc()
+
+        REQUEST_LATENCY.labels(
+            request.method, endpoint
+        ).observe(time.perf_counter() - start_time)
+
+        return response
+
+    app.mount("/metrics", make_asgi_app())
+
+TASK_SERVICE_URL = os.getenv("TASK_SERVICE_URL", "http://task_service:8001").rstrip("/")
+CANARY_TASK_SERVICE_URL = os.getenv("CANARY_TASK_SERVICE_URL", "").strip().rstrip("/") or None
+GATEWAY_SELF_URL = os.getenv("GATEWAY_URL", "http://127.0.0.1:8000").rstrip("/")
+CANARY_HISTORY_PATH = os.getenv("CANARY_HISTORY_PATH", "/tmp/deploymind_canary_history.json")
+
+canary_controller = CanaryController(
+    stable_url=TASK_SERVICE_URL,
+    canary_url=CANARY_TASK_SERVICE_URL,
+    history_path=CANARY_HISTORY_PATH,
+)
+
+github_session_store = GitHubSessionStore()
+
+
+def _get_github_client() -> GitHubClient:
+    return GitHubClient()
+
+
+def _resolve_session_token(deploymind_gh_sid: Optional[str]) -> Optional[str]:
+    sess = github_session_store.get_session(deploymind_gh_sid)
+    return sess.access_token if sess else None
+
+
+class GitHubTokenConnectRequest(BaseModel):
+    token: str = Field(..., min_length=8, description="Scoped GitHub Personal Access Token (stored backend-only)")
+
+
+class GitHubAnalyzeRequest(BaseModel):
+    owner: str = Field(..., min_length=1)
+    repo: str = Field(..., min_length=1)
+    pr_number: Optional[int] = Field(default=None, ge=1)
+    base_branch: Optional[str] = None
+    head_branch: Optional[str] = None
+
+
+def _sync_canary_prom_metrics(prev_state: Optional[CanaryState] = None) -> None:
+    if not HAS_PROMETHEUS:
+        return
+    CANARY_WEIGHT_GAUGE.set(canary_controller.canary_weight)
+    if prev_state == CanaryState.IN_PROGRESS and canary_controller.state == CanaryState.ROLLED_BACK:
+        CANARY_ROLLBACKS_TOTAL.inc()
 
 
 class TaskRequest(BaseModel):
     title: Optional[str] = None
     payload: Optional[dict] = None
+
+
+class AnalyzeRequest(BaseModel):
+    diff_text: str = Field(
+        ...,
+        min_length=1,
+        description="Unified or git diff text describing the proposed code change",
+    )
+    execute_validations: bool = Field(
+        default=True,
+        description="Run live health checks, API tests, and load tests against services",
+    )
+
+
+class CanaryDeployRequest(BaseModel):
+    initial_weight: int = Field(default=10, ge=1, le=100)
+    steps: Optional[List[int]] = None
+    step_interval_seconds: float = Field(default=2.5, ge=0.2, le=60.0)
+    max_error_rate_pct: float = Field(default=5.0, ge=0.0, le=100.0)
+    max_latency_ms: float = Field(default=1500.0, ge=50.0, le=30000.0)
+    auto_progress: bool = True
+    risk_score: Optional[float] = None
+    risk_level: Optional[str] = None
+    decision: str = "CANARY"
+    decision_reason: str = ""
+
+
+class CanaryProbeRequest(BaseModel):
+    count: int = Field(default=10, ge=1, le=50)
+
+
+class CanaryFaultRequest(BaseModel):
+    unhealthy: bool = False
+    error_rate: float = 0.0
+    latency_ms: int = 0
 
 
 @app.get("/")
@@ -60,43 +221,654 @@ def health_check():
     return {"status": "healthy"}
 
 
-@app.post("/tasks")
-async def create_task(task: TaskRequest):
-    async with httpx.AsyncClient() as client:
+@app.get("/analyze/architecture")
+def get_architecture():
+    """Return the service dependency graph discovered from codebase and docker-compose."""
+    analyzer = DependencyAnalyzer(root_dir=str(ROOT_DIR))
+    return analyzer.analyze().to_dict()
+
+
+@app.post("/analyze")
+async def analyze_deployment(req: AnalyzeRequest):
+    """Run the full DeployMind analysis, validation, and decision pipeline for a git diff."""
+    if not req.diff_text.strip():
+        raise HTTPException(status_code=422, detail="diff_text must not be empty or whitespace only.")
+
+    pre_change = ChangeAnalyzer().analyze_diff(req.diff_text)
+    if len(pre_change.changed_files) == 0:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Invalid or unrecognized diff_text: no changed files could be parsed. "
+                "Provide a valid git or unified diff containing file headers such as 'diff --git a/... b/...' or '--- a/...\\n+++ b/...'."
+            ),
+        )
+
+    def _run() -> dict:
+        pipeline = DeployMindPipeline(root_dir=str(ROOT_DIR))
+        report = pipeline.run_pipeline(
+            diff_text=req.diff_text,
+            execute_validations=req.execute_validations,
+            gateway_url=GATEWAY_SELF_URL,
+            service_urls=HealthChecker.resolve_service_urls(),
+        ).to_dict()
+        c_status = canary_controller.get_status()
+        report["canary_execution"] = {
+            "mode": c_status["traffic_splitting_mode"],
+            "canary_configured": c_status["canary_configured"],
+            "traffic_splitting_active": c_status["state"] == CanaryState.IN_PROGRESS.value,
+            "canary_state": c_status["state"],
+            "canary_weight": c_status["canary_weight"],
+            "aws_provisioning_active": False,
+            "note": (
+                "Local weighted traffic splitting is configured between task_service (stable) and task_service_canary (canary). "
+                "AWS ALB weighted target group / ECS rollout automation requires live AWS infrastructure."
+                if c_status["canary_configured"]
+                else "CANARY_TASK_SERVICE_URL is not configured; local canary execution requires a canary upstream container."
+            ),
+        }
+        return report
+
+    return await run_in_threadpool(_run)
+
+
+# ─── Project Archive Upload & Isolated Analysis Endpoints ──────────────────
+async def _read_bounded_upload(upload: UploadFile, max_bytes: int = MAX_COMPRESSED_BYTES) -> bytes:
+    chunk_size = 256 * 1024
+    buf = bytearray()
+    while True:
+        chunk = await upload.read(chunk_size)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Uploaded file '{upload.filename}' exceeds maximum upload limit ({max_bytes // (1024 * 1024)} MB).",
+            )
+    return bytes(buf)
+
+
+@app.post("/projects/inspect")
+async def inspect_project_archive(archive: UploadFile = File(...)):
+    """Safely extract an uploaded project archive in an isolated temp dir and return detected structure & files."""
+    payload = await _read_bounded_upload(archive)
+    filename = archive.filename or "project.zip"
+
+    def _run_inspect() -> dict:
         try:
-            res = await client.post(f"{TASK_SERVICE_URL}/tasks", json=task.model_dump(), timeout=10.0)
+            with safe_extract_archive(payload, filename=filename) as ws:
+                summary = ProjectStaticAnalyzer(ws.root_dir, ws.analyzed_files).analyze().to_dict()
+                files = read_project_file_list(ws.root_dir, ws.analyzed_files)
+                return {
+                    "archive_name": ws.archive_name,
+                    "archive_format": ws.archive_format,
+                    "compressed_bytes": ws.compressed_bytes,
+                    "uncompressed_bytes": ws.uncompressed_bytes,
+                    "total_files": ws.total_files,
+                    "ignored_entries_count": ws.ignored_entries_count,
+                    "stripped_prefix": ws.stripped_prefix,
+                    "execution_policy": "static_only_no_code_executed",
+                    "summary": summary,
+                    "files": files[:300],
+                }
+        except ArchiveValidationError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+    return await run_in_threadpool(_run_inspect)
+
+
+@app.post("/projects/analyze-archive")
+async def analyze_project_archive(
+    archive: UploadFile = File(...),
+    baseline_archive: Optional[UploadFile] = File(default=None),
+    diff_file: Optional[UploadFile] = File(default=None),
+    diff_text: Optional[str] = Form(default=None),
+    selected_files: Optional[str] = Form(default=None),
+):
+    """Safely analyze an uploaded project archive (plus optional baseline ZIP, diff file, or selected files)."""
+    cand_bytes = await _read_bounded_upload(archive)
+    cand_name = archive.filename or "project.zip"
+
+    base_bytes: Optional[bytes] = None
+    base_name = "baseline.zip"
+    if baseline_archive is not None and (baseline_archive.filename or "").strip():
+        base_bytes = await _read_bounded_upload(baseline_archive)
+        base_name = baseline_archive.filename or "baseline.zip"
+
+    explicit_diff = (diff_text or "").strip()
+    if diff_file is not None and (diff_file.filename or "").strip():
+        diff_raw = await _read_bounded_upload(diff_file, max_bytes=2 * 1024 * 1024)
+        explicit_diff = diff_raw.decode("utf-8", errors="replace").strip()
+
+    parsed_selected: Optional[List[str]] = None
+    if selected_files and selected_files.strip():
+        try:
+            loaded = json.loads(selected_files)
+            if isinstance(loaded, list):
+                parsed_selected = [str(x).strip() for x in loaded if str(x).strip()]
+        except json.JSONDecodeError:
+            parsed_selected = [s.strip() for s in selected_files.split(",") if s.strip()]
+
+    def _run_external() -> dict:
+        try:
+            with safe_extract_archive(cand_bytes, filename=cand_name) as cand_ws:
+                archive_meta = {
+                    "archive_name": cand_ws.archive_name,
+                    "archive_format": cand_ws.archive_format,
+                    "compressed_bytes": cand_ws.compressed_bytes,
+                    "uncompressed_bytes": cand_ws.uncompressed_bytes,
+                    "total_files": cand_ws.total_files,
+                    "ignored_entries_count": cand_ws.ignored_entries_count,
+                    "stripped_prefix": cand_ws.stripped_prefix,
+                }
+                project_name = Path(cand_name).stem
+                if base_bytes is not None:
+                    with safe_extract_archive(base_bytes, filename=base_name) as base_ws:
+                        report = analyze_external_project(
+                            project_root=cand_ws.root_dir,
+                            rel_files=cand_ws.analyzed_files,
+                            source_type="zip_upload",
+                            project_name=project_name,
+                            baseline_root=base_ws.root_dir,
+                            baseline_files=base_ws.analyzed_files,
+                            archive_metadata=archive_meta,
+                        )
+                else:
+                    report = analyze_external_project(
+                        project_root=cand_ws.root_dir,
+                        rel_files=cand_ws.analyzed_files,
+                        source_type="zip_upload",
+                        project_name=project_name,
+                        explicit_diff_text=explicit_diff or None,
+                        selected_files=parsed_selected,
+                        archive_metadata=archive_meta,
+                    )
+        except ArchiveValidationError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+        c_status = canary_controller.get_status()
+        report["canary_execution"] = {
+            "mode": "static_external_project",
+            "canary_configured": c_status["canary_configured"],
+            "traffic_splitting_active": False,
+            "canary_state": c_status["state"],
+            "canary_weight": c_status["canary_weight"],
+            "aws_provisioning_active": False,
+            "note": (
+                "External archive evaluated via isolated static inspection (no uploaded code was executed). "
+                "Live traffic splitting runs only against connected DeployMind runtime targets."
+            ),
+        }
+        return report
+
+    return await run_in_threadpool(_run_external)
+
+
+# ─── GitHub OAuth / Session & Repository Analysis Endpoints ────────────────
+@app.get("/github/status")
+async def get_github_status(deploymind_gh_sid: Optional[str] = Cookie(default=None)):
+    """Return backend GitHub integration capabilities & current HttpOnly session status."""
+    sess = github_session_store.get_session(deploymind_gh_sid)
+    return {
+        "oauth_configured": GitHubClient.oauth_configured(),
+        "server_token_configured": bool(os.getenv("GITHUB_TOKEN", "").strip()),
+        "authenticated": sess is not None,
+        **(sess.to_public_dict() if sess else {"auth_method": None, "user": None, "expires_at": None}),
+    }
+
+
+@app.get("/github/oauth/login")
+async def github_oauth_login(mode: str = Query(default="redirect")):
+    """Initiate backend GitHub OAuth 2.0 flow cleanly with single-use CSRF state."""
+    gh = _get_github_client()
+    state = github_session_store.issue_oauth_state()
+    try:
+        authorize_url = gh.build_oauth_authorize_url(state=state)
+    except GitHubIntegrationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+    if mode == "json":
+        return {"authorize_url": authorize_url}
+    return RedirectResponse(url=authorize_url, status_code=302)
+
+
+@app.get("/github/oauth/callback")
+async def github_oauth_callback(
+    code: Optional[str] = None,
+    state: Optional[str] = None,
+    error: Optional[str] = None,
+):
+    """Exchange OAuth code on the backend, create HttpOnly session cookie, redirect cleanly."""
+    frontend_redirect = os.getenv("FRONTEND_URL", "http://localhost:5173").rstrip("/")
+    if error:
+        return RedirectResponse(url=f"{frontend_redirect}/?github_error={error}#risk", status_code=302)
+    if not code or not github_session_store.consume_oauth_state(state):
+        raise HTTPException(status_code=400, detail="Invalid or expired GitHub OAuth CSRF state parameter.")
+
+    gh = _get_github_client()
+    try:
+        token = await gh.exchange_oauth_code(code)
+        user = await gh.get_user(token)
+    except GitHubIntegrationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+    sess = github_session_store.create_session(access_token=token, auth_method="oauth", user=user)
+    resp = RedirectResponse(url=f"{frontend_redirect}/?github_connected=1#risk", status_code=302)
+    resp.set_cookie(
+        key=GITHUB_SESSION_COOKIE,
+        value=sess.session_id,
+        httponly=True,
+        samesite="lax",
+        path="/",
+        max_age=github_session_store.ttl_seconds,
+    )
+    return resp
+
+
+@app.post("/github/session/connect")
+async def connect_github_pat_session(
+    req: GitHubTokenConnectRequest,
+    response: Response,
+):
+    """Authenticate a developer session on the backend using a PAT stored exclusively server-side."""
+    gh = _get_github_client()
+    try:
+        user = await gh.get_user(req.token.strip())
+    except GitHubIntegrationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+    sess = github_session_store.create_session(
+        access_token=req.token.strip(),
+        auth_method="pat",
+        user=user,
+    )
+    response.set_cookie(
+        key=GITHUB_SESSION_COOKIE,
+        value=sess.session_id,
+        httponly=True,
+        samesite="lax",
+        path="/",
+        max_age=github_session_store.ttl_seconds,
+    )
+    return sess.to_public_dict()
+
+
+@app.delete("/github/session")
+@app.post("/github/session/disconnect")
+async def disconnect_github_session(
+    response: Response,
+    deploymind_gh_sid: Optional[str] = Cookie(default=None),
+):
+    github_session_store.revoke_session(deploymind_gh_sid)
+    response.delete_cookie(key=GITHUB_SESSION_COOKIE, path="/")
+    return {"authenticated": False, "auth_method": None, "user": None}
+
+
+@app.get("/github/repos")
+async def list_github_repos(
+    owner: Optional[str] = Query(default=None),
+    deploymind_gh_sid: Optional[str] = Cookie(default=None),
+):
+    token = _resolve_session_token(deploymind_gh_sid)
+    gh = _get_github_client()
+    try:
+        repos = await gh.list_repos(token=token, owner=owner)
+        return {"repos": repos}
+    except GitHubIntegrationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+
+@app.get("/github/repos/{owner}/{repo}/branches")
+async def list_github_branches(
+    owner: str,
+    repo: str,
+    deploymind_gh_sid: Optional[str] = Cookie(default=None),
+):
+    token = _resolve_session_token(deploymind_gh_sid)
+    gh = _get_github_client()
+    try:
+        repo_meta = await gh.get_repo(owner, repo, token=token)
+        branches = await gh.list_branches(owner, repo, token=token)
+        return {"repo": repo_meta, "branches": branches}
+    except GitHubIntegrationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+
+@app.get("/github/repos/{owner}/{repo}/pulls")
+async def list_github_pulls(
+    owner: str,
+    repo: str,
+    state: str = Query(default="all"),
+    deploymind_gh_sid: Optional[str] = Cookie(default=None),
+):
+    token = _resolve_session_token(deploymind_gh_sid)
+    gh = _get_github_client()
+    try:
+        pulls = await gh.list_pulls(owner, repo, state=state, token=token)
+        return {"pulls": pulls}
+    except GitHubIntegrationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+
+@app.get("/github/repos/{owner}/{repo}/compare")
+async def compare_github_branches(
+    owner: str,
+    repo: str,
+    base: str = Query(...),
+    head: str = Query(...),
+    deploymind_gh_sid: Optional[str] = Cookie(default=None),
+):
+    token = _resolve_session_token(deploymind_gh_sid)
+    gh = _get_github_client()
+    try:
+        bundle = await gh.compare_branches(owner, repo, base=base, head=head, token=token)
+        return {
+            "compare": bundle["compare"],
+            "base_ref": bundle["base_ref"],
+            "head_ref": bundle["head_ref"],
+            "changed_filenames": bundle["changed_filenames"],
+        }
+    except GitHubIntegrationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+
+@app.post("/github/analyze")
+async def analyze_github_change(
+    req: GitHubAnalyzeRequest,
+    deploymind_gh_sid: Optional[str] = Cookie(default=None),
+):
+    """Fetch a real PR or branch comparison diff + repo structure cleanly and run DeployMind analysis."""
+    token = _resolve_session_token(deploymind_gh_sid)
+    gh = _get_github_client()
+
+    if req.pr_number is None and not (req.base_branch and req.head_branch):
+        raise HTTPException(
+            status_code=422,
+            detail="Provide either pr_number or both base_branch and head_branch to compare.",
+        )
+
+    try:
+        if req.pr_number is not None:
+            bundle = await gh.get_pr_bundle(req.owner, req.repo, req.pr_number, token=token)
+            source_type = "github_pr"
+            github_meta = {"repo": f"{req.owner}/{req.repo}", "pr": bundle["pr"]}
+        else:
+            bundle = await gh.compare_branches(
+                req.owner,
+                req.repo,
+                base=req.base_branch or "",
+                head=req.head_branch or "",
+                token=token,
+            )
+            source_type = "github_compare"
+            github_meta = {
+                "repo": f"{req.owner}/{req.repo}",
+                "compare": bundle["compare"],
+                "base_branch": req.base_branch,
+                "head_branch": req.head_branch,
+            }
+
+        diff_text = (bundle.get("diff_text") or "").strip()
+        if not diff_text:
+            raise HTTPException(
+                status_code=422,
+                detail="Selected GitHub Pull Request or branch comparison has no textual diff changes between base and head.",
+            )
+
+        with tempfile.TemporaryDirectory(prefix="deploymind_gh_") as tmp:
+            tmp_path = Path(tmp)
+            try:
+                rel_files = await gh.fetch_repo_snapshot(
+                    req.owner,
+                    req.repo,
+                    ref=bundle["head_ref"],
+                    target_dir=tmp_path,
+                    token=token,
+                    changed_hints=bundle.get("changed_filenames") or [],
+                )
+            except GitHubIntegrationError:
+                # Proceed cleanly using changed filenames if tree/contents hit unauthenticated quota
+                rel_files = list(bundle.get("changed_filenames") or [])
+
+            def _run_analysis() -> dict:
+                report = analyze_external_project(
+                    project_root=tmp_path,
+                    rel_files=rel_files,
+                    source_type=source_type,
+                    project_name=f"{req.owner}/{req.repo}",
+                    explicit_diff_text=diff_text,
+                    github_metadata=github_meta,
+                )
+                c_status = canary_controller.get_status()
+                report["canary_execution"] = {
+                    "mode": "static_external_project",
+                    "canary_configured": c_status["canary_configured"],
+                    "traffic_splitting_active": False,
+                    "canary_state": c_status["state"],
+                    "canary_weight": c_status["canary_weight"],
+                    "aws_provisioning_active": False,
+                    "note": (
+                        f"GitHub {source_type} evaluated via static repository inspection and live PR/compare diff. "
+                        "Repository code was never executed locally."
+                    ),
+                }
+                return report
+
+            return await run_in_threadpool(_run_analysis)
+    except GitHubIntegrationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+
+# ─── Canary Deployment Lifecycle Endpoints ─────────────────────────────────
+@app.get("/canary/status")
+async def get_canary_status():
+    """Probe live stable/canary health and return active rollout state, telemetry, and history."""
+    prev = canary_controller.state
+    await canary_controller.probe_health()
+    _sync_canary_prom_metrics(prev)
+    return canary_controller.get_status()
+
+
+@app.post("/canary/deploy")
+async def start_canary_deploy(req: CanaryDeployRequest):
+    """Begin real weighted canary deployment across stable and canary containers."""
+    if req.decision.upper() == "BLOCKED":
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot deploy canary: DecisionEngine verdict is BLOCKED.",
+        )
+
+    steps = req.steps
+    if not steps:
+        steps = (
+            [5, 15, 50, 100]
+            if (req.risk_level or "").upper() == "HIGH"
+            else [req.initial_weight, 25, 50, 100]
+        )
+
+    cfg = CanaryRolloutConfig(
+        initial_weight=req.initial_weight,
+        steps=steps,
+        step_interval_seconds=req.step_interval_seconds,
+        max_error_rate_pct=req.max_error_rate_pct,
+        max_latency_ms=req.max_latency_ms,
+        auto_progress=req.auto_progress,
+        risk_score=req.risk_score,
+        risk_level=req.risk_level,
+        decision=req.decision,
+        decision_reason=req.decision_reason,
+    )
+    try:
+        status = await canary_controller.start_rollout(cfg)
+        _sync_canary_prom_metrics()
+        return status
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
+@app.post("/canary/promote")
+async def promote_canary_stage():
+    """Advance canary rollout to the next traffic stage or complete full promotion."""
+    try:
+        status = canary_controller.promote_step()
+        _sync_canary_prom_metrics()
+        return status
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@app.post("/canary/rollback")
+async def rollback_canary(reason: Optional[str] = "Manual rollback requested from control plane."):
+    """Immediately revert 100% traffic to stable version and archive rollback history."""
+    prev = canary_controller.state
+    status = canary_controller.rollback(reason or "Manual rollback triggered.")
+    _sync_canary_prom_metrics(prev)
+    return status
+
+
+@app.post("/canary/reset")
+async def reset_canary_state():
+    """Return canary controller to IDLE (0% canary / 100% stable) while preserving history."""
+    status = canary_controller.reset()
+    _sync_canary_prom_metrics()
+    return status
+
+
+@app.post("/canary/probe")
+async def send_canary_probe_traffic(req: CanaryProbeRequest):
+    """Send live GET /tasks requests through the weighted router to observe real stable/canary distribution."""
+    results = []
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        for _ in range(req.count):
+            track, target_url, expected_ver = canary_controller.select_target()
+            prev = canary_controller.state
+            t0 = time.perf_counter()
+            try:
+                res = await client.get(f"{target_url}/tasks")
+                lat_ms = (time.perf_counter() - t0) * 1000.0
+                canary_controller.record_request(track, res.status_code, lat_ms, failed=res.status_code >= 500)
+                if HAS_PROMETHEUS:
+                    CANARY_ROUTED_REQUESTS.labels(track, str(res.status_code)).inc()
+                _sync_canary_prom_metrics(prev)
+                results.append({
+                    "track": track,
+                    "version": res.headers.get("X-Service-Version", expected_ver),
+                    "status_code": res.status_code,
+                    "latency_ms": round(lat_ms, 2),
+                })
+            except httpx.RequestError as exc:
+                lat_ms = (time.perf_counter() - t0) * 1000.0
+                canary_controller.record_request(track, 503, lat_ms, failed=True)
+                if HAS_PROMETHEUS:
+                    CANARY_ROUTED_REQUESTS.labels(track, "error").inc()
+                _sync_canary_prom_metrics(prev)
+                results.append({
+                    "track": track,
+                    "version": expected_ver,
+                    "status_code": 503,
+                    "error": str(exc),
+                })
+
+    return {
+        "sent": len(results),
+        "stable_routed": sum(1 for r in results if r["track"] == "stable"),
+        "canary_routed": sum(1 for r in results if r["track"] == "canary"),
+        "results": results,
+        "status": canary_controller.get_status(),
+    }
+
+
+@app.post("/canary/fault")
+async def toggle_canary_fault(req: CanaryFaultRequest):
+    """Proxy fault simulation toggle to local canary instance (when test controls are enabled)."""
+    if not CANARY_TASK_SERVICE_URL:
+        raise HTTPException(status_code=503, detail="Canary upstream URL not configured.")
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        try:
+            res = await client.post(f"{CANARY_TASK_SERVICE_URL}/canary/fault", json=req.model_dump())
             return Response(
                 content=res.content,
                 status_code=res.status_code,
                 media_type=res.headers.get("content-type", "application/json"),
             )
         except httpx.RequestError as exc:
+            raise HTTPException(status_code=503, detail=f"Canary instance unreachable: {str(exc)}")
+
+
+# ─── Weighted Task Routing Proxy ───────────────────────────────────────────
+async def _proxy_task_request(method: str, path: str, json_body: Optional[dict] = None) -> Response:
+    track, target_url, expected_ver = canary_controller.select_target()
+    prev = canary_controller.state
+    t0 = time.perf_counter()
+
+    async with httpx.AsyncClient() as client:
+        try:
+            res = await client.request(
+                method,
+                f"{target_url}{path}",
+                json=json_body,
+                timeout=10.0,
+            )
+            lat_ms = (time.perf_counter() - t0) * 1000.0
+            canary_controller.record_request(track, res.status_code, lat_ms, failed=res.status_code >= 500)
+            if HAS_PROMETHEUS:
+                CANARY_ROUTED_REQUESTS.labels(track, str(res.status_code)).inc()
+            _sync_canary_prom_metrics(prev)
+
+            headers = {
+                "X-Canary-Track": track,
+                "X-Canary-Version": res.headers.get("X-Service-Version", expected_ver),
+            }
+            return Response(
+                content=res.content,
+                status_code=res.status_code,
+                media_type=res.headers.get("content-type", "application/json"),
+                headers=headers,
+            )
+        except httpx.RequestError as exc:
+            lat_ms = (time.perf_counter() - t0) * 1000.0
+            canary_controller.record_request(track, 503, lat_ms, failed=True)
+            if HAS_PROMETHEUS:
+                CANARY_ROUTED_REQUESTS.labels(track, "error").inc()
+            _sync_canary_prom_metrics(prev)
+
+            # If canary failed, fail back cleanly to stable after rolling back canary
+            if track == "canary":
+                try:
+                    fallback = await client.request(
+                        method,
+                        f"{TASK_SERVICE_URL}{path}",
+                        json=json_body,
+                        timeout=10.0,
+                    )
+                    return Response(
+                        content=fallback.content,
+                        status_code=fallback.status_code,
+                        media_type=fallback.headers.get("content-type", "application/json"),
+                        headers={
+                            "X-Canary-Track": "stable-fallback",
+                            "X-Canary-Version": canary_controller.stable_version,
+                        },
+                    )
+                except httpx.RequestError:
+                    pass
+
             raise HTTPException(status_code=503, detail=f"Task Service unavailable: {str(exc)}")
+
+
+@app.post("/tasks")
+async def create_task(task: TaskRequest):
+    return await _proxy_task_request("POST", "/tasks", json_body=task.model_dump())
 
 
 @app.get("/tasks")
 async def list_tasks():
-    async with httpx.AsyncClient() as client:
-        try:
-            res = await client.get(f"{TASK_SERVICE_URL}/tasks", timeout=10.0)
-            return Response(
-                content=res.content,
-                status_code=res.status_code,
-                media_type=res.headers.get("content-type", "application/json"),
-            )
-        except httpx.RequestError as exc:
-            raise HTTPException(status_code=503, detail=f"Task Service unavailable: {str(exc)}")
+    return await _proxy_task_request("GET", "/tasks")
 
 
 @app.post("/tasks/{task_id}/process")
 async def process_task(task_id: str):
-    async with httpx.AsyncClient() as client:
-        try:
-            res = await client.post(f"{TASK_SERVICE_URL}/tasks/{task_id}/process", timeout=10.0)
-            return Response(
-                content=res.content,
-                status_code=res.status_code,
-                media_type=res.headers.get("content-type", "application/json"),
-            )
-        except httpx.RequestError as exc:
-            raise HTTPException(status_code=503, detail=f"Task Service unavailable: {str(exc)}")
+    return await _proxy_task_request("POST", f"/tasks/{task_id}/process")

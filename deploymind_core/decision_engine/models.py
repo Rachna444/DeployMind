@@ -1,5 +1,5 @@
-from dataclasses import dataclass, asdict
-from typing import List, Dict, Any
+from dataclasses import dataclass, field
+from typing import Dict, Any
 
 
 @dataclass
@@ -9,6 +9,7 @@ class DecisionResult:
     risk_level: str
     risk_score: float
     summary: Dict[str, Any]
+    rollout_policy: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -16,5 +17,6 @@ class DecisionResult:
             "reason": self.reason,
             "risk_level": self.risk_level,
             "risk_score": self.risk_score,
+            "rollout_policy": self.rollout_policy,
             "summary": self.summary,
         }

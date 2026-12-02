@@ -3,3 +3,19 @@ __pycache__/
 *.pyc
 .env
 
+
+# Frontend environment secrets
+frontend/.env
+frontend/.env.*
+!frontend/.env.example
+
+# Build and dependency folders
+**/node_modules/
+**/dist/
+
+# Python cache
+__pycache__/
+*.py[cod]
+.venv/
+
+cUsersShubham BhardwajDeployMindfrontend/

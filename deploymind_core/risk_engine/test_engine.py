@@ -74,6 +74,29 @@ class TestRiskEngine(unittest.TestCase):
         self.assertGreaterEqual(result["risk_score"], 70)
         self.assertEqual(result["risk_level"], "HIGH")
 
+    def test_critical_service_single_and_multifile_changes(self):
+        single = self.engine.calculate_risk(
+            affected_service="gateway",
+            added_lines=3,
+            changed_files_count=1,
+            change_types=["modified"],
+        ).to_dict()
+        self.assertEqual(single["risk_score"], 35)
+        self.assertEqual(single["risk_level"], "MEDIUM")
+        self.assertTrue(any(f["name"] == "Critical Service Modified" for f in single["factors"]))
+
+        multi = self.engine.calculate_risk(
+            change_analysis={
+                "summary": {"total_changed_files": 2, "total_added_lines": 4, "total_deleted_lines": 0},
+                "changed_files": [
+                    {"file_path": "app/worker_service/main.py", "affected_service": "worker_service", "change_type": "modified"},
+                    {"file_path": "app/gateway/main.py", "affected_service": "gateway", "change_type": "modified"},
+                ],
+            }
+        ).to_dict()
+        self.assertTrue(any(f["name"] == "Critical Service Modified" for f in multi["factors"]))
+        self.assertEqual(multi["summary"]["affected_service"], "gateway")
+
     def test_convenience_functions(self):
         json_str = calculate_risk_score_to_json(
             affected_service="gateway",

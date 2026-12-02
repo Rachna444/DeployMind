@@ -39,7 +39,18 @@ class RiskEngine:
             if files and not change_types:
                 change_types = [f.get("change_type", "modified") for f in files]
             if files and not affected_service:
-                affected_service = files[0].get("affected_service")
+                # Prefer any critical service touched across all changed files so
+                # multi-file diffs modifying gateway/root/compose never miss criticality.
+                critical_match = next(
+                    (
+                        f.get("affected_service")
+                        for f in files
+                        if (f.get("affected_service") or "").lower() in self.CRITICAL_SERVICES
+                        or (f.get("file_path") or "").split("/")[-1].lower() in self.CRITICAL_SERVICES
+                    ),
+                    None,
+                )
+                affected_service = critical_match or files[0].get("affected_service")
 
         # Process blast_radius dict if provided
         if blast_radius:
